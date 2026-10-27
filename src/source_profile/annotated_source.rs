@@ -335,12 +335,13 @@ fn env_flag_enabled(name: &str) -> bool {
 }
 
 fn astyle_candidates(root: &Path) -> Vec<PathBuf> {
+    let exe = std::env::consts::EXE_SUFFIX;
     vec![
-        root.join("package/astyle/mprofiler_astyle.exe"),
-        root.join("astyle-3.6.16-x64/build/mprofiler/Release/AStyle.exe"),
-        root.join("astyle-3.6.16-x64/build/mprofiler/AStyle.exe"),
-        root.join("package/astyle/astyle.exe"),
-        root.join("astyle-3.6.16-x64/astyle.exe"),
+        root.join(format!("package/astyle/mprofiler_astyle{exe}")),
+        root.join(format!("astyle-3.6.16-x64/build/mprofiler/Release/AStyle{exe}")),
+        root.join(format!("astyle-3.6.16-x64/build/mprofiler/AStyle{exe}")),
+        root.join(format!("package/astyle/astyle{exe}")),
+        root.join(format!("astyle-3.6.16-x64/astyle{exe}")),
     ]
 }
 
@@ -672,6 +673,32 @@ mod tests {
         assert!(args.iter().any(|arg| arg == "--keep-one-line-statements"));
     }
 
+    /// A fake formatter script: PowerShell on Windows, POSIX sh elsewhere. The
+    /// formatted file path is the last argument in both.
+    fn script_formatter(dir: &Path, name: &str, powershell: &str, sh: &str) -> FormatterCommand {
+        if cfg!(windows) {
+            let script = dir.join(format!("{name}.ps1"));
+            fs::write(&script, powershell).unwrap();
+            FormatterCommand {
+                program: PathBuf::from("powershell.exe"),
+                args: vec![
+                    "-NoProfile".to_string(),
+                    "-ExecutionPolicy".to_string(),
+                    "Bypass".to_string(),
+                    "-File".to_string(),
+                    script.to_string_lossy().to_string(),
+                ],
+            }
+        } else {
+            let script = dir.join(format!("{name}.sh"));
+            fs::write(&script, sh).unwrap();
+            FormatterCommand {
+                program: PathBuf::from("sh"),
+                args: vec![script.to_string_lossy().to_string()],
+            }
+        }
+    }
+
     #[test]
     fn formats_annotated_source_with_astyle_without_indenting_mprofiler_comments() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -688,27 +715,20 @@ mod tests {
             "// [MProfiler] p=1.000000%, cpu_cycles=1000, l2d_cache_refill=1000".to_string(),
         );
 
-        let formatter_script = source_dir.join("fake_formatter.ps1");
-        fs::write(
-            &formatter_script,
+        // Re-indents the annotation line, as astyle would without protection.
+        let formatter = script_formatter(
+            &source_dir,
+            "fake_formatter",
             r#"
 $path = $args[$args.Length - 1]
 $text = Get-Content -Raw -LiteralPath $path
 $text = $text -replace '(?m)^// \[MProfiler\]', '    // [MProfiler]'
 Set-Content -NoNewline -LiteralPath $path -Value $text
 "#,
-        )
-        .unwrap();
-        let formatter = FormatterCommand {
-            program: PathBuf::from("powershell.exe"),
-            args: vec![
-                "-NoProfile".to_string(),
-                "-ExecutionPolicy".to_string(),
-                "Bypass".to_string(),
-                "-File".to_string(),
-                formatter_script.to_string_lossy().to_string(),
-            ],
-        };
+            r#"path="$1"
+sed -i 's|^// \[MProfiler\]|    // [MProfiler]|' "$path"
+"#,
+        );
         let annotated = write_annotated_file_with_formatter(
             &source,
             &annotations,
@@ -739,26 +759,19 @@ Set-Content -NoNewline -LiteralPath $path -Value $text
         let source = long_dir.join("tick.cpp");
         fs::write(&source, "void Tick() {}\n").unwrap();
 
-        let formatter_script = scratch.join("reject_long_arg.ps1");
-        fs::write(
-            &formatter_script,
+        let formatter = script_formatter(
+            &scratch,
+            "reject_long_arg",
             r#"
 $path = $args[$args.Length - 1]
 if ($path.Length -gt 120) { exit 23 }
 Add-Content -LiteralPath $path -Value "// formatter saw short path"
 "#,
-        )
-        .unwrap();
-        let formatter = FormatterCommand {
-            program: PathBuf::from("powershell.exe"),
-            args: vec![
-                "-NoProfile".to_string(),
-                "-ExecutionPolicy".to_string(),
-                "Bypass".to_string(),
-                "-File".to_string(),
-                formatter_script.to_string_lossy().to_string(),
-            ],
-        };
+            r#"path="$1"
+[ ${#path} -gt 120 ] && exit 23
+echo "// formatter saw short path" >> "$path"
+"#,
+        );
 
         run_formatter(&formatter, &source).unwrap();
 

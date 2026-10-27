@@ -35,11 +35,13 @@ cargo test
 
 ## Runtime Dependency
 
-執行時需要 `libsimpleperf_report.dll`（Windows x86_64），DLL 搜尋順序：
-1. `{exe_dir}/bin/windows/x86_64/`
+執行時需要 NDK simpleperf 的報表函式庫：Windows 是 `libsimpleperf_report.dll`，Linux 是 `libsimpleperf_report.so`（`<host>` 分別為 `windows`、`linux`）。搜尋順序：
+1. `{exe_dir}/bin/<host>/x86_64/`
 2. `{exe_dir}/`
-3. `{cwd}/bin/windows/x86_64/`
+3. `{cwd}/bin/<host>/x86_64/`
 4. `{cwd}/`（fallback）
+
+上層 AndroidProfiler 的 `.cargo/config.toml` 預設 Windows target，在 Linux 建置要加 `--target x86_64-unknown-linux-gnu`。
 
 ## Architecture
 

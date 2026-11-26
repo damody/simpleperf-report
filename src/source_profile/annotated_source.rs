@@ -610,7 +610,7 @@ mod tests {
     #[test]
     fn sanitizes_verbatim_windows_paths_as_relative_output_paths() {
         let sanitized = sanitized_absolute_path(Path::new(
-            r"\\?\C:\Users\damod\AppData\Local\Android\Sdk\ndk\source.cpp",
+            r"\\?\C:\Users\user\AppData\Local\Android\Sdk\ndk\source.cpp",
         ));
 
         assert!(!sanitized.is_absolute());

@@ -97,26 +97,11 @@ struct LegacyArgs {
 fn find_dll_dir() -> PathBuf {
     let exe = std::env::current_exe().unwrap_or_default();
     let exe_dir = exe.parent().unwrap_or(Path::new("."));
-
-    // Try exe_dir/bin/windows/x86_64/
-    let sub = exe_dir.join("bin").join("windows").join("x86_64");
-    if sub.join("libsimpleperf_report.dll").exists() {
-        return exe_dir.to_path_buf();
-    }
-
-    // Try alongside the exe
-    if exe_dir.join("libsimpleperf_report.dll").exists() {
-        return exe_dir.to_path_buf();
-    }
-
-    // Fallback: use working directory
     let cwd = std::env::current_dir().unwrap_or_default();
-    let sub = cwd.join("bin").join("windows").join("x86_64");
-    if sub.join("libsimpleperf_report.dll").exists() {
-        return cwd;
-    }
-
-    cwd
+    // Beside the exe (or its bin/<os>/x86_64/), else the working directory.
+    ffi::lib_dir_in(exe_dir)
+        .or_else(|| ffi::lib_dir_in(&cwd))
+        .unwrap_or(cwd)
 }
 
 fn apply_options(lib: &ffi::ReportLib, args: &LegacyArgs) -> Result<()> {
@@ -186,8 +171,8 @@ fn run_legacy(args: LegacyArgs) -> Result<()> {
     for record_file in &args.record_files {
         info!("Loading {}", record_file);
         validate_legacy_record_file(Path::new(record_file))?;
-        let lib =
-            ffi::ReportLib::new(&dll_dir).context("Failed to load libsimpleperf_report.dll")?;
+        let lib = ffi::ReportLib::new(&dll_dir)
+            .with_context(|| format!("Failed to load {}", ffi::REPORT_LIB))?;
         apply_options(&lib, &args)?;
         lib.show_ip_for_unknown_symbol();
         lib.set_record_file(record_file)?;

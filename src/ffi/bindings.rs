@@ -102,12 +102,36 @@ unsafe fn ptr_to_string(p: *const c_char) -> String {
     CStr::from_ptr(p).to_string_lossy().into_owned()
 }
 
+/// The NDK report library for this platform.
+pub const REPORT_LIB: &str = if cfg!(windows) {
+    "libsimpleperf_report.dll"
+} else if cfg!(target_os = "macos") {
+    "libsimpleperf_report.dylib"
+} else {
+    "libsimpleperf_report.so"
+};
+
+/// NDK layout folder for this platform: `bin/<os>/x86_64/`.
+pub fn platform_bin_dir(root: &Path) -> PathBuf {
+    let os = if cfg!(windows) {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "darwin"
+    } else {
+        "linux"
+    };
+    root.join("bin").join(os).join("x86_64")
+}
+
+/// `dir` itself or its `bin/<os>/x86_64/` when it holds [`REPORT_LIB`].
+pub fn lib_dir_in(dir: &Path) -> Option<PathBuf> {
+    [dir.to_path_buf(), platform_bin_dir(dir)]
+        .into_iter()
+        .find(|d| d.join(REPORT_LIB).is_file())
+}
+
 fn resolve_dll_dir(exe_dir: &Path) -> PathBuf {
-    let sub = exe_dir.join("bin").join("windows").join("x86_64");
-    if sub.join("libsimpleperf_report.dll").exists() {
-        return sub;
-    }
-    exe_dir.to_path_buf()
+    lib_dir_in(exe_dir).unwrap_or_else(|| exe_dir.to_path_buf())
 }
 
 macro_rules! load_fn {
@@ -127,7 +151,9 @@ impl ReportLib {
         let dll_dir = resolve_dll_dir(dll_dir_hint);
 
         // Load dependent lib (libwinpthread-1.dll) first on Windows
-        let dep_lib = {
+        let dep_lib = if !cfg!(windows) {
+            None
+        } else {
             let dep_path = dll_dir.join("libwinpthread-1.dll");
             if dep_path.exists() {
                 Some(unsafe {
@@ -139,7 +165,7 @@ impl ReportLib {
             }
         };
 
-        let lib_path = dll_dir.join("libsimpleperf_report.dll");
+        let lib_path = dll_dir.join(REPORT_LIB);
         let lib = unsafe {
             Library::new(&lib_path).with_context(|| format!("Failed to load {:?}", lib_path))?
         };
@@ -441,5 +467,32 @@ impl Drop for ReportLib {
             unsafe { (self.fns.destroy)(self.instance) };
             self.instance = std::ptr::null_mut();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_this_platforms_library_beside_the_exe_or_in_its_bin_folder() {
+        let root = std::env::temp_dir().join(format!("spr-libdir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let other = if cfg!(windows) {
+            "libsimpleperf_report.so"
+        } else {
+            "libsimpleperf_report.dll"
+        };
+        let nested = platform_bin_dir(&root);
+        std::fs::create_dir_all(&nested).unwrap();
+        // Only the other platform's library: not a match.
+        std::fs::write(root.join(other), b"").unwrap();
+        assert_eq!(lib_dir_in(&root), None);
+        std::fs::write(nested.join(REPORT_LIB), b"").unwrap();
+        assert_eq!(lib_dir_in(&root), Some(nested.clone()));
+        std::fs::write(root.join(REPORT_LIB), b"").unwrap();
+        assert_eq!(lib_dir_in(&root), Some(root.clone()));
+        assert_eq!(resolve_dll_dir(&nested), nested);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

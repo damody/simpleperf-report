@@ -8,7 +8,9 @@
 //! hit). With `cpu-cycles` recorded too, MCPS (million cycles per second) and CPI follow.
 //! Without an instruction event the report says what to record instead.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+
+use serde::{Deserialize, Serialize};
 
 /// Event counts of one event, by process, thread and function (self).
 #[derive(Default)]
@@ -112,6 +114,125 @@ fn command_duration(cmdline: &str) -> Option<f64> {
     None
 }
 
+/// The recording's length in seconds and where it came from: the record command's
+/// `--duration`, else the first to the last sample of any event.
+fn duration(totals: &CounterTotals, cmdline: &str) -> (f64, &'static str) {
+    let span_s = {
+        let first = totals
+            .events
+            .values()
+            .filter_map(|c| c.first_ns)
+            .min()
+            .unwrap_or(0);
+        let last = totals.events.values().map(|c| c.last_ns).max().unwrap_or(0);
+        last.saturating_sub(first) as f64 / 1e9
+    };
+    match command_duration(cmdline) {
+        Some(seconds) => (seconds, "錄製指令的 --duration"),
+        None => (span_s.max(1e-9), "第一個到最後一個樣本"),
+    }
+}
+
+/// One thread or function's counts in [`MipsCounts`].
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CountsRow {
+    pub name: String,
+    /// The instruction event's count; `None` without an instruction event.
+    pub instructions: Option<u64>,
+    /// The cycle event's count; `None` without a cycle event.
+    pub cycles: Option<u64>,
+}
+
+/// A recording's raw counts for comparing two recordings (`compare`): every thread, keyed
+/// by `thread · process` (pids and tids differ between runs; threads of one name are
+/// added up), and every function, keyed by `function [module]`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct MipsCounts {
+    /// The perf.data this came from.
+    pub source: String,
+    pub cmdline: String,
+    pub duration_s: f64,
+    pub duration_source: String,
+    /// Every recorded event.
+    pub events: Vec<String>,
+    pub instruction_event: Option<String>,
+    pub cycle_event: Option<String>,
+    pub threads: Vec<CountsRow>,
+    pub functions: Vec<CountsRow>,
+}
+
+/// [`MipsCounts`] of `totals`; names as in [`summarize`].
+pub fn counts(
+    totals: &CounterTotals,
+    source: &str,
+    cmdline: &str,
+    process_name: impl Fn(u32) -> String,
+    thread_name: impl Fn(u32) -> String,
+    function_name: impl Fn(i64) -> String,
+) -> MipsCounts {
+    let pick = |is: fn(&str) -> bool| {
+        totals
+            .events
+            .iter()
+            .filter(|(name, _)| is(name))
+            .max_by_key(|(_, counts)| counts.total)
+    };
+    let instructions = pick(is_instruction_event);
+    let cycles = pick(is_cycle_event);
+    let (duration_s, duration_source) = duration(totals, cmdline);
+    fn rows<K: Copy + std::hash::Hash + Eq>(
+        instructions: Option<&HashMap<K, u64>>,
+        cycles: Option<&HashMap<K, u64>>,
+        name: impl Fn(K) -> String,
+    ) -> Vec<CountsRow> {
+        let mut by_name: BTreeMap<String, CountsRow> = BTreeMap::new();
+        for (map, is_cycles) in [(instructions, false), (cycles, true)] {
+            let Some(map) = map else { continue };
+            for (key, count) in map {
+                let name = name(*key);
+                let row = by_name.entry(name.clone()).or_insert_with(|| CountsRow {
+                    name,
+                    instructions: instructions.map(|_| 0),
+                    cycles: cycles.map(|_| 0),
+                });
+                let slot = if is_cycles { &mut row.cycles } else { &mut row.instructions };
+                *slot.get_or_insert(0) += count;
+            }
+        }
+        by_name.into_values().collect()
+    }
+    let mut events: Vec<String> = totals.events.keys().cloned().collect();
+    events.sort();
+    MipsCounts {
+        source: source.to_owned(),
+        cmdline: cmdline.to_owned(),
+        duration_s,
+        duration_source: duration_source.to_owned(),
+        events,
+        instruction_event: instructions.map(|(name, _)| name.clone()),
+        cycle_event: cycles.map(|(name, _)| name.clone()),
+        threads: rows(
+            instructions.map(|(_, c)| &c.by_tid),
+            cycles.map(|(_, c)| &c.by_tid),
+            |(pid, tid)| {
+                let thread = match thread_name(tid) {
+                    name if name.is_empty() => format!("tid {tid}"),
+                    name => name,
+                };
+                match process_name(pid) {
+                    process if process.is_empty() => thread,
+                    process => format!("{thread} · {process}"),
+                }
+            },
+        ),
+        functions: rows(
+            instructions.map(|(_, c)| &c.by_func),
+            cycles.map(|(_, c)| &c.by_func),
+            &function_name,
+        ),
+    }
+}
+
 /// The MIPS of a recording. `process_name`, `thread_name` and `function_name` name the
 /// ids; `cmdline` is the record command (its `--duration` is the recording's length,
 /// else the first to the last sample of any event).
@@ -137,20 +258,7 @@ pub fn summarize(
         .iter()
         .filter(|(name, _)| is_cycle_event(name))
         .max_by_key(|(_, counts)| counts.total);
-    let span_s = {
-        let first = totals
-            .events
-            .values()
-            .filter_map(|c| c.first_ns)
-            .min()
-            .unwrap_or(0);
-        let last = totals.events.values().map(|c| c.last_ns).max().unwrap_or(0);
-        last.saturating_sub(first) as f64 / 1e9
-    };
-    let (duration_s, duration_source) = match command_duration(cmdline) {
-        Some(seconds) => (seconds, "錄製指令的 --duration"),
-        None => (span_s.max(1e-9), "第一個到最後一個樣本"),
-    };
+    let (duration_s, duration_source) = duration(totals, cmdline);
     let row = |name: String, instr: u64, cyc: Option<u64>| {
         let mips = instr as f64 / duration_s / 1e6;
         let mcps = cyc.map(|c| c as f64 / duration_s / 1e6);
@@ -343,6 +451,36 @@ mod tests {
         assert!((s.total.mips - 2_100.0).abs() < 1e-9);
         let html = html(&MipsReport::Summary(s));
         assert!(html.contains("2100.0") && html.contains("CPI"), "{html}");
+    }
+
+    /// Counts for comparing: threads keyed by name and process (same-named threads added
+    /// up, pids and tids dropped), functions by name, every key with both events.
+    #[test]
+    fn counts_key_threads_by_name_for_comparing() {
+        let mut totals = totals();
+        // A second thread named like tid 11 in the same process, and a cycles-only key.
+        totals.add("instructions", 10, 12, 2, 1_500_000_000, 500_000_000);
+        totals.add("cpu-cycles", 20, 21, 4, 1_000_000_000, 7);
+        let c = counts(
+            &totals,
+            "a/perf.data",
+            "simpleperf record --duration 4",
+            |pid| if pid == 10 { "game".into() } else { String::new() },
+            |tid| if tid == 12 { "t11".into() } else { format!("t{tid}") },
+            |func| format!("f{func} [lib.so]"),
+        );
+        assert_eq!(c.duration_s, 4.0);
+        assert_eq!(c.cycle_event.as_deref(), Some("cpu-cycles"));
+        let thread = |name: &str| c.threads.iter().find(|r| r.name == name).unwrap().clone();
+        assert_eq!(thread("t11 · game").instructions, Some(1_500_000_000));
+        assert_eq!(thread("t11 · game").cycles, Some(1_000_000_000));
+        // An unnamed process: the thread name alone.
+        assert_eq!(thread("t20").instructions, Some(200_000_000));
+        assert_eq!(thread("t21").instructions, Some(0));
+        assert_eq!(thread("t21").cycles, Some(7));
+        assert_eq!(c.functions.len(), 4);
+        let json = serde_json::to_string(&c).unwrap();
+        assert_eq!(serde_json::from_str::<MipsCounts>(&json).unwrap(), c);
     }
 
     #[test]

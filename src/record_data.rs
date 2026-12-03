@@ -320,6 +320,31 @@ impl RecordData {
         )
     }
 
+    /// Every thread's and function's raw counts, for comparing recordings
+    /// (`crate::compare`); before `limit_percents`.
+    pub fn mips_counts(&self, source: &str) -> crate::mips::MipsCounts {
+        let processes = self.gen_process_names();
+        let threads = self.gen_thread_names();
+        crate::mips::counts(
+            &self.counters,
+            source,
+            &self.cmdline,
+            |pid| processes.get(&pid).cloned().unwrap_or_default(),
+            |tid| threads.get(&tid).cloned().unwrap_or_default(),
+            |func| self.function_label(func),
+        )
+    }
+
+    /// `function [module]` of a function id (the module's file name only).
+    fn function_label(&self, func: i64) -> String {
+        let Some(function) = self.functions.get_func(func) else {
+            return format!("func {func}");
+        };
+        let lib = self.libs.get_lib(function.lib_id).name.clone();
+        let lib = lib.rsplit(['/', '\\']).next().unwrap_or(&lib).to_owned();
+        format!("{} [{lib}]", function.func_name)
+    }
+
     fn gen_process_names(&self) -> HashMap<u32, String> {
         let mut names = HashMap::new();
         for event in self.events.values() {

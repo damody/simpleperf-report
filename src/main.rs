@@ -1,3 +1,4 @@
+mod compare;
 mod ffi;
 mod frame_graph;
 mod html_writer;
@@ -29,6 +30,39 @@ struct Cli {
 enum Command {
     /// Generate source-line reports from an MProfiler source profile bundle.
     Source(source_profile::cli::SourceArgs),
+    /// Compare two recordings: the heaviest threads' and functions' MIPS / MCPS / IPC.
+    Compare(CompareArgs),
+}
+
+#[derive(Parser, Debug)]
+struct CompareArgs {
+    /// The base recording: a perf.data, or the JSON `--mips-json` wrote for one
+    #[arg(long)]
+    base: PathBuf,
+    /// The recording compared with the base (perf.data or `--mips-json` JSON)
+    #[arg(long)]
+    target: PathBuf,
+    /// Output HTML page
+    #[arg(short = 'o', long = "report_path", default_value = "compare.html")]
+    report_path: PathBuf,
+    /// Also write the comparison as CSV
+    #[arg(long)]
+    csv: Option<PathBuf>,
+    /// Also write the comparison as JSON (`-` for stdout)
+    #[arg(long)]
+    json: Option<PathBuf>,
+    /// Threads compared
+    #[arg(long = "top-threads", default_value_t = compare::TOP_THREADS)]
+    top_threads: usize,
+    /// Functions compared
+    #[arg(long = "top-functions", default_value_t = compare::TOP_FUNCTIONS)]
+    top_functions: usize,
+    /// Symbol file system directory (for perf.data inputs)
+    #[arg(long)]
+    symfs: Option<String>,
+    /// Don't open the page in a browser
+    #[arg(long = "no_browser", alias = "no-browser")]
+    no_browser: bool,
 }
 
 #[derive(Parser, Debug)]
@@ -93,6 +127,11 @@ struct LegacyArgs {
     /// Disable frame graph analysis
     #[arg(long = "no-frame-graph", alias = "no_frame_graph")]
     no_frame_graph: bool,
+
+    /// Also write every thread's and function's instruction / cycle counts as JSON, the
+    /// input `compare` reads without loading the perf.data again
+    #[arg(long = "mips-json", alias = "mips_json")]
+    mips_json: Option<PathBuf>,
 }
 
 fn find_dll_dir() -> PathBuf {
@@ -186,6 +225,13 @@ fn run_legacy(args: LegacyArgs) -> Result<()> {
     }
 
     let mips = record_data.mips_report();
+    if let Some(path) = &args.mips_json {
+        let source = args.record_files.join(", ");
+        let counts = record_data.mips_counts(&source);
+        std::fs::write(path, serde_json::to_vec_pretty(&counts)?)
+            .with_context(|| format!("Failed to write {}", path.display()))?;
+        info!("MIPS counts written to '{}'", path.display());
+    }
     record_data.limit_percents(args.min_func_percent, args.min_callchain_percent);
     record_data.sort_call_graph_by_function_name();
 
@@ -202,12 +248,62 @@ fn run_legacy(args: LegacyArgs) -> Result<()> {
     Ok(())
 }
 
+/// A recording's counts: a `--mips-json` JSON as written, a perf.data loaded.
+fn load_counts(path: &Path, symfs: Option<&str>) -> Result<mips::MipsCounts> {
+    if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("json")) {
+        let text = std::fs::read(path)
+            .with_context(|| format!("Failed to read {}", path.display()))?;
+        return serde_json::from_slice(&text)
+            .with_context(|| format!("{} is not a --mips-json file", path.display()));
+    }
+    validate_legacy_record_file(path)?;
+    let lib = ffi::ReportLib::new(&find_dll_dir())
+        .with_context(|| format!("Failed to load {}", ffi::REPORT_LIB))?;
+    if let Some(symfs) = symfs {
+        lib.set_symfs(symfs)?;
+    }
+    lib.show_ip_for_unknown_symbol();
+    let file = path.to_string_lossy();
+    lib.set_record_file(&file)?;
+    let mut record_data = record_data::RecordData::new();
+    record_data.frame_graph_enabled = false;
+    record_data.load_record_file(&lib)?;
+    Ok(record_data.mips_counts(&file))
+}
+
+fn run_compare(args: CompareArgs) -> Result<()> {
+    let base = load_counts(&args.base, args.symfs.as_deref())?;
+    let target = load_counts(&args.target, args.symfs.as_deref())?;
+    let comparison = compare::compare(&base, &target, args.top_threads, args.top_functions);
+    std::fs::write(&args.report_path, compare::html(&comparison))
+        .with_context(|| format!("Failed to write {}", args.report_path.display()))?;
+    info!("Comparison written to '{}'", args.report_path.display());
+    if let Some(path) = &args.csv {
+        std::fs::write(path, compare::csv(&comparison))
+            .with_context(|| format!("Failed to write {}", path.display()))?;
+    }
+    if let Some(path) = &args.json {
+        let json = serde_json::to_string_pretty(&comparison)?;
+        if path.as_os_str() == "-" {
+            println!("{json}");
+        } else {
+            std::fs::write(path, json)
+                .with_context(|| format!("Failed to write {}", path.display()))?;
+        }
+    }
+    if !args.no_browser {
+        let _ = open::that(&args.report_path);
+    }
+    Ok(())
+}
+
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let cli = Cli::parse();
 
     let result = match cli.command {
         Some(Command::Source(args)) => source_profile::cli::run_source_command(args),
+        Some(Command::Compare(args)) => run_compare(args),
         None => run_legacy(cli.legacy),
     };
 

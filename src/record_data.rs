@@ -30,6 +30,8 @@ pub struct RecordData {
     pub frame_markers: Vec<(String, String)>,
     /// Whether frame graph analysis is enabled.
     pub frame_graph_enabled: bool,
+    /// Event counts per process / thread / function, for MIPS (`crate::mips`).
+    pub counters: crate::mips::CounterTotals,
 }
 
 impl RecordData {
@@ -45,6 +47,7 @@ impl RecordData {
             timed_samples: HashMap::new(),
             frame_markers: Vec::new(),
             frame_graph_enabled: true,
+            counters: crate::mips::CounterTotals::default(),
         }
     }
 
@@ -118,6 +121,14 @@ impl RecordData {
             }
 
             thread.add_callstack(sample.period, &callstack);
+            self.counters.add(
+                &raw_event.name,
+                sample.pid,
+                sample.tid,
+                callstack[0].1,
+                sample.time,
+                sample.period,
+            );
 
             // Collect timed samples for frame graph analysis.
             if self.frame_graph_enabled {
@@ -286,6 +297,27 @@ impl RecordData {
             source_files: Vec::new(),
             frame_graph_data,
         }
+    }
+
+    /// MIPS of the loaded samples; before `limit_percents`, which drops threads and
+    /// functions.
+    pub fn mips_report(&self) -> crate::mips::MipsReport {
+        let processes = self.gen_process_names();
+        let threads = self.gen_thread_names();
+        crate::mips::summarize(
+            &self.counters,
+            &self.cmdline,
+            |pid| processes.get(&pid).cloned().unwrap_or_default(),
+            |tid| threads.get(&tid).cloned().unwrap_or_default(),
+            |func| {
+                let Some(function) = self.functions.get_func(func) else {
+                    return String::new();
+                };
+                let lib = self.libs.get_lib(function.lib_id).name.clone();
+                let lib = lib.rsplit(['/', '\\']).next().unwrap_or(&lib).to_owned();
+                format!("{} [{lib}]", function.func_name)
+            },
+        )
     }
 
     fn gen_process_names(&self) -> HashMap<u32, String> {

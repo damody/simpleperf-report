@@ -1,6 +1,7 @@
 mod ffi;
 mod frame_graph;
 mod html_writer;
+mod mips;
 mod model;
 mod record_data;
 mod source_profile;
@@ -184,13 +185,14 @@ fn run_legacy(args: LegacyArgs) -> Result<()> {
         record_data.aggregate_by_thread_name();
     }
 
+    let mips = record_data.mips_report();
     record_data.limit_percents(args.min_func_percent, args.min_callchain_percent);
     record_data.sort_call_graph_by_function_name();
 
     let record_info = record_data.gen_record_info();
 
     let output_path = PathBuf::from(&args.report_path);
-    html_writer::write_html(&output_path, &record_info)?;
+    html_writer::write_html(&output_path, &record_info, Some(&mips))?;
     info!("Report generated at '{}'", args.report_path);
 
     if !args.no_browser {

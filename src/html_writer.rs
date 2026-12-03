@@ -59,7 +59,11 @@ const INLINE_CSS: &str = r#"
 .textRight { text-align: right; }
 "#;
 
-pub fn write_html(output_path: &Path, record_info: &RecordInfo) -> Result<()> {
+pub fn write_html(
+    output_path: &Path,
+    record_info: &RecordInfo,
+    mips: Option<&crate::mips::MipsReport>,
+) -> Result<()> {
     let file = std::fs::File::create(output_path)?;
     let mut w = BufWriter::new(file);
 
@@ -98,6 +102,11 @@ pub fn write_html(output_path: &Path, record_info: &RecordInfo) -> Result<()> {
     write!(w, "<script>")?;
     w.write_all(REPORT_HTML_JS.as_bytes())?;
     write!(w, "</script>")?;
+
+    // MIPS above the interactive report (crate::mips).
+    if let Some(mips) = mips {
+        w.write_all(crate::mips::html(mips).as_bytes())?;
+    }
 
     // Content div
     write!(w, r#"<div id="report_content"></div>"#)?;

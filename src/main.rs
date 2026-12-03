@@ -30,18 +30,26 @@ struct Cli {
 enum Command {
     /// Generate source-line reports from an MProfiler source profile bundle.
     Source(source_profile::cli::SourceArgs),
-    /// Compare two recordings: the heaviest threads' and functions' MIPS / MCPS / IPC.
+    /// Compare recordings (a base and one or more others): the heaviest threads' and
+    /// functions' MIPS / MCPS / IPC / CPI.
     Compare(CompareArgs),
 }
 
 #[derive(Parser, Debug)]
 struct CompareArgs {
-    /// The base recording: a perf.data, or the JSON `--mips-json` wrote for one
+    /// The base recording: a perf.data, a folder holding one (an AProfiler recording), or
+    /// the JSON `--mips-json` wrote for one
     #[arg(long)]
     base: PathBuf,
-    /// The recording compared with the base (perf.data or `--mips-json` JSON)
-    #[arg(long)]
-    target: PathBuf,
+    /// A recording compared with the base (as --base); repeat for several
+    #[arg(long, required = true)]
+    target: Vec<PathBuf>,
+    /// The name shown for the base (default: its path)
+    #[arg(long = "base-title")]
+    base_title: Option<String>,
+    /// The names shown for the targets, in --target order; repeat
+    #[arg(long = "target-title")]
+    target_title: Vec<String>,
     /// Output HTML page
     #[arg(short = 'o', long = "report_path", default_value = "compare.html")]
     report_path: PathBuf,
@@ -250,6 +258,17 @@ fn run_legacy(args: LegacyArgs) -> Result<()> {
 
 /// A recording's counts: a `--mips-json` JSON as written, a perf.data loaded.
 fn load_counts(path: &Path, symfs: Option<&str>) -> Result<mips::MipsCounts> {
+    // A recording folder: its perf.data.
+    let folder_data;
+    let path = if path.is_dir() {
+        folder_data = path.join("perf.data");
+        if !folder_data.is_file() {
+            anyhow::bail!("{} has no perf.data", path.display());
+        }
+        folder_data.as_path()
+    } else {
+        path
+    };
     if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("json")) {
         let text = std::fs::read(path)
             .with_context(|| format!("Failed to read {}", path.display()))?;
@@ -273,8 +292,29 @@ fn load_counts(path: &Path, symfs: Option<&str>) -> Result<mips::MipsCounts> {
 
 fn run_compare(args: CompareArgs) -> Result<()> {
     let base = load_counts(&args.base, args.symfs.as_deref())?;
-    let target = load_counts(&args.target, args.symfs.as_deref())?;
-    let comparison = compare::compare(&base, &target, args.top_threads, args.top_functions);
+    let targets = args
+        .target
+        .iter()
+        .map(|path| load_counts(path, args.symfs.as_deref()))
+        .collect::<Result<Vec<_>>>()?;
+    let base_input = compare::Input {
+        title: args.base_title.clone().unwrap_or_default(),
+        counts: &base,
+    };
+    let target_inputs: Vec<compare::Input> = targets
+        .iter()
+        .enumerate()
+        .map(|(index, counts)| compare::Input {
+            title: args.target_title.get(index).cloned().unwrap_or_default(),
+            counts,
+        })
+        .collect();
+    let comparison = compare::compare(
+        &base_input,
+        &target_inputs,
+        args.top_threads,
+        args.top_functions,
+    );
     std::fs::write(&args.report_path, compare::html(&comparison))
         .with_context(|| format!("Failed to write {}", args.report_path.display()))?;
     info!("Comparison written to '{}'", args.report_path.display());

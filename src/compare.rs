@@ -4,7 +4,9 @@
 //!
 //! - Threads match by `thread · process` (pids and tids differ between runs; threads of
 //!   one name in a process are added up), functions by `function [module]` (an unknown
-//!   symbol is named by its module and address, as the report shows it).
+//!   symbol is named by its module and address, as the report shows it). A thread a
+//!   recording has without its process (an old `--mips-json`, a process not named) takes
+//!   the one process that thread name has in the others.
 //! - Load: cycles per second (MCPS) when every recording has a cycle event, else
 //!   instructions per second (MIPS); per second because the recordings can be of
 //!   different lengths, cycles because they are the CPU time a thread used whatever it
@@ -170,6 +172,52 @@ fn presence(in_base: bool, in_targets: &[bool]) -> String {
     }
 }
 
+/// The separator of a thread row's `thread · process` name.
+const PROCESS_SEPARATOR: &str = " · ";
+
+/// Every recording's thread rows, a row with no process (`GameThread`: a recording that
+/// could not name the process) named after the one process its thread name has in the
+/// recordings that could (`GameThread · com.example`), so the two are one row instead of
+/// `僅基準` and `僅對照`. A thread name in several processes, or in none, stays as it is;
+/// rows that become one name are added up.
+fn fill_missing_processes(recordings: &[&[CountsRow]]) -> Vec<Vec<CountsRow>> {
+    let mut processes: BTreeMap<&str, std::collections::BTreeSet<&str>> = BTreeMap::new();
+    for row in recordings.iter().flat_map(|rows| rows.iter()) {
+        if let Some((thread, process)) = row.name.rsplit_once(PROCESS_SEPARATOR) {
+            processes.entry(thread).or_default().insert(process);
+        }
+    }
+    recordings
+        .iter()
+        .map(|rows| {
+            let mut by_name: BTreeMap<String, CountsRow> = BTreeMap::new();
+            for row in rows.iter() {
+                let mut row = row.clone();
+                let only = processes
+                    .get(row.name.as_str())
+                    .filter(|p| p.len() == 1 && !row.name.contains(PROCESS_SEPARATOR))
+                    .and_then(|p| p.first());
+                if let Some(process) = only {
+                    row.name = format!("{}{PROCESS_SEPARATOR}{process}", row.name);
+                }
+                match by_name.get_mut(&row.name) {
+                    None => {
+                        by_name.insert(row.name.clone(), row);
+                    }
+                    Some(sum) => {
+                        for (total, add) in [(&mut sum.instructions, row.instructions), (&mut sum.cycles, row.cycles)] {
+                            if let Some(add) = add {
+                                *total.get_or_insert(0) += add;
+                            }
+                        }
+                    }
+                }
+            }
+            by_name.into_values().collect()
+        })
+        .collect()
+}
+
 fn compare_rows(
     base: (&[CountsRow], f64),
     targets: &[(&[CountsRow], f64)],
@@ -267,9 +315,13 @@ pub fn compare(
             shortest, longest
         ));
     }
-    let target_threads: Vec<(&[CountsRow], f64)> = targets
+    let threads = fill_missing_processes(
+        &all().map(|input| input.counts.threads.as_slice()).collect::<Vec<_>>(),
+    );
+    let target_threads: Vec<(&[CountsRow], f64)> = threads[1..]
         .iter()
-        .map(|t| (t.counts.threads.as_slice(), t.counts.duration_s))
+        .zip(targets)
+        .map(|(rows, t)| (rows.as_slice(), t.counts.duration_s))
         .collect();
     let target_functions: Vec<(&[CountsRow], f64)> = targets
         .iter()
@@ -285,7 +337,7 @@ pub fn compare(
         load_by: if by_cycles { "MCPS" } else { "MIPS" }.into(),
         notes,
         threads: compare_rows(
-            (&base.counts.threads, base.counts.duration_s),
+            (&threads[0], base.counts.duration_s),
             &target_threads,
             by_cycles,
             top_threads,
@@ -517,6 +569,40 @@ mod tests {
             title: String::new(),
             counts,
         }
+    }
+
+    /// A recording that could not name the process (`GameThread`) matches the one that
+    /// could (`GameThread · game`); a thread name in two processes stays apart.
+    #[test]
+    fn threads_without_a_process_match_the_named_process() {
+        let base = counts(
+            10.0,
+            vec![
+                row("GameThread · game", Some(10_000_000_000), Some(10_000_000_000)),
+                row("Worker · game", Some(1_000_000_000), Some(1_000_000_000)),
+                row("Worker · other", Some(1_000_000_000), Some(1_000_000_000)),
+                row("writer", Some(1_000_000_000), Some(1_000_000_000)),
+            ],
+            vec![],
+        );
+        let target = counts(
+            10.0,
+            vec![
+                row("GameThread", Some(30_000_000_000), Some(20_000_000_000)),
+                row("Worker", Some(1_000_000_000), Some(1_000_000_000)),
+                row("writer", Some(2_000_000_000), Some(2_000_000_000)),
+            ],
+            vec![],
+        );
+        let c = compare(&input(&base), &[input(&target)], 20, 100);
+        let g = c.threads.iter().find(|r| r.name == "GameThread · game").unwrap();
+        assert_eq!(g.presence, "");
+        assert_eq!(g.base.mips, Some(1_000.0));
+        assert_eq!(g.targets[0].rates.mips, Some(3_000.0));
+        assert_eq!(g.targets[0].mips.pct, Some(200.0));
+        assert!(c.threads.iter().all(|r| r.name != "GameThread"));
+        assert_eq!(c.threads.iter().find(|r| r.name == "Worker").unwrap().presence, "僅對照 1");
+        assert_eq!(c.threads.iter().find(|r| r.name == "writer").unwrap().presence, "");
     }
 
     /// Rates per second (recordings of different lengths compare), each target's

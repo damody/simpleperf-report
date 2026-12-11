@@ -32,6 +32,9 @@ pub struct RecordData {
     pub frame_graph_enabled: bool,
     /// Event counts per process / thread / function, for MIPS (`crate::mips`).
     pub counters: crate::mips::CounterTotals,
+    /// Process names from the recordings' COMM records ([`crate::perf_comm`]), for the
+    /// processes whose main thread was never sampled.
+    pub comm_process_names: HashMap<u32, String>,
 }
 
 impl RecordData {
@@ -48,6 +51,7 @@ impl RecordData {
             frame_markers: Vec::new(),
             frame_graph_enabled: true,
             counters: crate::mips::CounterTotals::default(),
+            comm_process_names: HashMap::new(),
         }
     }
 
@@ -345,11 +349,21 @@ impl RecordData {
         format!("{} [{lib}]", function.func_name)
     }
 
+    /// Read the process names of `path`'s COMM records (call after loading it).
+    pub fn read_comm_process_names(&mut self, path: &std::path::Path) {
+        self.comm_process_names.extend(crate::perf_comm::process_names(path));
+    }
+
+    /// Every process's name: its sampled main thread's in any event, else its main
+    /// thread's COMM record (a process whose main thread never ran is named too, so its
+    /// threads match the same process in another recording).
     fn gen_process_names(&self) -> HashMap<u32, String> {
-        let mut names = HashMap::new();
+        let mut names = self.comm_process_names.clone();
         for event in self.events.values() {
             for process in event.processes.values() {
-                names.insert(process.pid, process.name.clone());
+                if !process.name.is_empty() {
+                    names.insert(process.pid, process.name.clone());
+                }
             }
         }
         names

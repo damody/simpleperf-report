@@ -4,6 +4,7 @@ mod frame_graph;
 mod html_writer;
 mod mips;
 mod model;
+mod perf_comm;
 mod record_data;
 mod source_profile;
 
@@ -226,6 +227,7 @@ fn run_legacy(args: LegacyArgs) -> Result<()> {
         lib.set_record_file(record_file)?;
         apply_post_record_options(&lib, &args)?;
         record_data.load_record_file(&lib)?;
+        record_data.read_comm_process_names(Path::new(record_file));
     }
 
     if args.aggregate_by_thread_name {
@@ -287,6 +289,7 @@ fn load_counts(path: &Path, symfs: Option<&str>) -> Result<mips::MipsCounts> {
     let mut record_data = record_data::RecordData::new();
     record_data.frame_graph_enabled = false;
     record_data.load_record_file(&lib)?;
+    record_data.read_comm_process_names(path);
     Ok(record_data.mips_counts(&file))
 }
 

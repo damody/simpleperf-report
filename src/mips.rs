@@ -12,6 +12,8 @@ use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
 
+use crate::i18n::{t, tf};
+
 /// Event counts of one event, by process, thread and function (self).
 #[derive(Default)]
 pub struct EventCounts {
@@ -106,10 +108,10 @@ impl ExtraColumn {
     /// The unit under the event's name in a header.
     pub fn unit(&self) -> &'static str {
         match self.kind {
-            ColumnKind::Rate => "百萬／秒",
-            ColumnKind::StallPct => "% cycles",
-            ColumnKind::Mpki => "MPKI（每千指令）",
-            ColumnKind::Count => "次數",
+            ColumnKind::Rate => t("mips.unit_rate"),
+            ColumnKind::StallPct => t("mips.unit_stall"),
+            ColumnKind::Mpki => t("mips.unit_mpki"),
+            ColumnKind::Count => t("mips.unit_count"),
         }
     }
 
@@ -182,7 +184,9 @@ pub fn extra_columns<'a>(events: impl IntoIterator<Item = &'a str>) -> Vec<Extra
 }
 
 /// The explanation of [`extra_columns`] for a report.
-pub const EXTRA_COLUMNS_NOTE: &str = "其他事件：百萬／秒 = 該事件取樣 period 的加總 ÷ 錄製秒數 ÷ 10<sup>6</sup>（和 MIPS／MCPS 同一套）；stalled-cycles-* 另列佔 cycles 的 %（該事件數 ÷ cpu-cycles）；名稱含 miss 的（cache-misses、branch-misses 等）另列 MPKI = 該事件數 ÷ 指令數 × 1000；tracepoint 只列次數。沒錄 cpu-cycles 時 % cycles 顯示「-」。事件多於硬體計數器時 simpleperf 會分時多工，各事件都只計入被排上的時間，未做比例換算，和 MIPS／MCPS 相同。";
+pub fn extra_columns_note() -> &'static str {
+    t("mips.extra_note")
+}
 
 /// One row of a MIPS table.
 #[derive(Clone, Debug, PartialEq)]
@@ -251,8 +255,8 @@ fn duration(totals: &CounterTotals, cmdline: &str) -> (f64, &'static str) {
         last.saturating_sub(first) as f64 / 1e9
     };
     match command_duration(cmdline) {
-        Some(seconds) => (seconds, "錄製指令的 --duration"),
-        None => (span_s.max(1e-9), "第一個到最後一個樣本"),
+        Some(seconds) => (seconds, t("mips.duration_cmdline")),
+        None => (span_s.max(1e-9), t("mips.duration_samples")),
     }
 }
 
@@ -505,7 +509,7 @@ pub fn summarize(
         duration_s,
         duration_source,
         total: row(
-            "全部".into(),
+            t("mips.all").into(),
             instructions.total,
             cycle_counts.map(|c| c.total),
             extras.iter().map(|(_, c)| c.total).collect(),
@@ -526,28 +530,35 @@ fn escape(text: &str) -> String {
 /// after Flamegraph). Without an instruction event there is nothing to show and no tab.
 pub fn html(report: &MipsReport) -> String {
     let mut out = String::from(
-        r#"<div id="mips_summary" class="container-fluid" style="display:none"><h4>MIPS</h4>"#,
+        r#"<div id="mips_summary" class="container-fluid" style="display:none">"#,
     );
+    out.push_str(&format!("<h4>{}</h4>", t("mips.title")));
     match report {
         MipsReport::Missing { .. } => return String::new(),
         MipsReport::Summary(summary) => {
             let with_cycles = summary.cycle_event.is_some();
             out.push_str(&format!(
-                "<p>MIPS = {} 事件的指令數 ÷ {:.3} 秒（{}）÷ 10<sup>6</sup>；函式是取樣落在該函式本身的指令。{}</p>",
-                escape(&summary.instruction_event),
-                summary.duration_s,
-                summary.duration_source,
-                summary.cycle_event.as_ref().map_or(String::new(), |cycles| format!(
-                    "MCPS = {} ÷ 秒 ÷ 10<sup>6</sup>，CPI = cycles ÷ instructions。",
-                    escape(cycles)
+                "<p>{}{}</p>",
+                tf(
+                    "mips.definition",
+                    &[
+                        &escape(&summary.instruction_event),
+                        &format!("{:.3}", summary.duration_s),
+                        &summary.duration_source
+                    ]
+                ),
+                summary.cycle_event.as_ref().map_or(String::new(), |cycles| tf(
+                    "mips.cycles_definition",
+                    &[&escape(cycles)]
                 ))
             ));
             if !summary.extra_columns.is_empty() {
-                out.push_str(&format!("<p>{EXTRA_COLUMNS_NOTE}</p>"));
+                out.push_str(&format!("<p>{}</p>", extra_columns_note()));
             }
             let table = |title: &str, rows: &[MipsRow]| {
                 let mut t = format!(
-                    r#"<h5>{title}</h5><div class="mipsScroll"><table class="table table-sm table-bordered" style="width:auto"><thead><tr><th>名稱</th><th class="textRight">MIPS</th>{}{}</tr></thead><tbody>"#,
+                    r#"<h5>{title}</h5><div class="mipsScroll"><table class="table table-sm table-bordered" style="width:auto"><thead><tr><th>{}</th><th class="textRight">MIPS</th>{}{}</tr></thead><tbody>"#,
+                    t("mips.name"),
                     if with_cycles {
                         r#"<th class="textRight">MCPS</th><th class="textRight">CPI</th>"#
                     } else {
@@ -587,10 +598,10 @@ pub fn html(report: &MipsReport) -> String {
                 t.push_str("</tbody></table></div>");
                 t
             };
-            out.push_str(&table("整體", std::slice::from_ref(&summary.total)));
-            out.push_str(&table("行程（前 30）", &summary.processes));
-            out.push_str(&table("執行緒（前 30）", &summary.threads));
-            out.push_str(&table("函式（前 30，自身）", &summary.functions));
+            out.push_str(&table(t("mips.overall"), std::slice::from_ref(&summary.total)));
+            out.push_str(&table(&tf("mips.processes", &[&TOP_ROWS]), &summary.processes));
+            out.push_str(&table(&tf("mips.threads", &[&TOP_ROWS]), &summary.threads));
+            out.push_str(&table(&tf("mips.functions", &[&TOP_ROWS]), &summary.functions));
         }
     }
     out.push_str("</div>");

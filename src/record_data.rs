@@ -242,19 +242,13 @@ impl RecordData {
         let record_time = if let Some(ts) = timestamp {
             if let Ok(secs) = ts.parse::<i64>() {
                 chrono::DateTime::from_timestamp(secs, 0)
-                    .map(|dt| {
-                        dt.with_timezone(&chrono::Local)
-                            .format("%Y-%m-%d (%A) %H:%M:%S")
-                            .to_string()
-                    })
+                    .map(|dt| record_time_text(&dt.with_timezone(&chrono::Local)))
                     .unwrap_or_default()
             } else {
                 String::new()
             }
         } else {
-            chrono::Local::now()
-                .format("%Y-%m-%d (%A) %H:%M:%S")
-                .to_string()
+            record_time_text(&chrono::Local::now())
         };
 
         let product_props = self.meta_info.get("product_props");
@@ -701,4 +695,24 @@ pub struct RecordInfo {
     pub source_files: Vec<serde_json::Value>,
     #[serde(rename = "frameGraphData", skip_serializing_if = "Vec::is_empty")]
     pub frame_graph_data: Vec<FrameGraphEventInfo>,
+}
+
+/// `2026-12-18 (Friday) 16:35:50`, the weekday in the report's language.
+fn record_time_text(time: &chrono::DateTime<chrono::Local>) -> String {
+    use chrono::Datelike;
+    const DAYS: [&str; 7] = [
+        "weekday.mon",
+        "weekday.tue",
+        "weekday.wed",
+        "weekday.thu",
+        "weekday.fri",
+        "weekday.sat",
+        "weekday.sun",
+    ];
+    format!(
+        "{} ({}) {}",
+        time.format("%Y-%m-%d"),
+        crate::i18n::t(DAYS[time.weekday().num_days_from_monday() as usize]),
+        time.format("%H:%M:%S")
+    )
 }

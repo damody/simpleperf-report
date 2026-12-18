@@ -61,6 +61,17 @@ const INLINE_CSS: &str = r#"
 .mipsScroll table { margin-bottom: 0; }
 .mipsScroll th:first-child, .mipsScroll td:first-child { position: sticky; left: 0; background: #fff; z-index: 1; }
 .mipsScroll + h5 { margin-top: 1rem; }
+.pieTitle { margin: 12px 16px 4px; font-weight: bold; }
+.pieBox { display: flex; flex-wrap: wrap; gap: 16px; align-items: flex-start; margin: 0 16px 16px; }
+.pieChart { flex: 1 1 480px; min-width: 300px; max-width: 640px; height: 480px; }
+.pieLegendWrap { flex: 1 1 360px; min-width: 280px; }
+.pieHint { color: #6c757d; font-size: 13px; margin-bottom: 4px; }
+.pieLegend { max-height: 456px; overflow-y: auto; border: 1px solid #dee2e6; border-radius: 4px; }
+.pieLegendRow { display: flex; align-items: flex-start; gap: 8px; padding: 4px 8px; cursor: pointer; border-bottom: 1px solid #f1f3f5; font-size: 13px; }
+.pieLegendRow:hover, .pieLegendRow.active { background: #e9f2ff; }
+.pieSwatch { flex: 0 0 12px; height: 12px; margin-top: 3px; border-radius: 2px; }
+.pieName { flex: 1 1 auto; white-space: normal; word-break: break-all; }
+.pieValue { flex: 0 0 auto; color: #495057; white-space: nowrap; font-variant-numeric: tabular-nums; }
 "#;
 
 pub fn write_html(
@@ -71,7 +82,11 @@ pub fn write_html(
     let file = std::fs::File::create(output_path)?;
     let mut w = BufWriter::new(file);
 
-    write!(w, r#"<html><head><meta charset="utf-8">"#)?;
+    write!(
+        w,
+        r#"<html lang="{}"><head><meta charset="utf-8">"#,
+        crate::i18n::lang().tag()
+    )?;
 
     // CSS links
     for &(kind, _key, url) in URLS {
@@ -101,6 +116,11 @@ pub fn write_html(
     write!(w, r#"<style type="text/css">{}</style>"#, INLINE_CSS)?;
 
     write!(w, "</head><body>")?;
+
+    // The texts in the report's language (crate::i18n), read by t() in report_html.js.
+    write!(w, r#"<script id="report_i18n" type="application/json">"#)?;
+    w.write_all(crate::i18n::js_table().replace("</", "<\\/").as_bytes())?;
+    write!(w, "</script>")?;
 
     // Inline JS (report_html.js)
     write!(w, "<script>")?;

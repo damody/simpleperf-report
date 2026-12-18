@@ -118,6 +118,19 @@ function closeHtml(name) {
     return `</${name}>`;
 }
 
+// The report's texts in its language (simpleperf-report src/i18n.rs): t('key', args...)
+// with {0}, {1}, ... filled in order.
+let gI18n = null;
+function t(key, ...args) {
+    if (gI18n === null) {
+        let table = document.getElementById('report_i18n');
+        gI18n = table ? JSON.parse(table.textContent) : {};
+    }
+    let text = key in gI18n ? gI18n[key] : key;
+    args.forEach((arg, index) => { text = text.split(`{${index}}`).join(arg); });
+    return text;
+}
+
 function getHtml(name, attrs={}) {
     let text;
     if ('text' in attrs) {
@@ -325,24 +338,24 @@ class RecordFileView {
         // Draw a table of 'Name', 'Value'.
         let rows = [];
         if (gRecordInfo.recordTime) {
-            rows.push(['Record Time', gRecordInfo.recordTime]);
+            rows.push([t('info.record_time'), gRecordInfo.recordTime]);
         }
         if (gRecordInfo.machineType) {
-            rows.push(['Machine Type', gRecordInfo.machineType]);
+            rows.push([t('info.machine'), gRecordInfo.machineType]);
         }
         if (gRecordInfo.androidVersion) {
-            rows.push(['Android Version', gRecordInfo.androidVersion]);
+            rows.push([t('info.android'), gRecordInfo.androidVersion]);
         }
         if (gRecordInfo.androidBuildFingerprint) {
-            rows.push(['Build Fingerprint', gRecordInfo.androidBuildFingerprint]);
+            rows.push([t('info.fingerprint'), gRecordInfo.androidBuildFingerprint]);
         }
         if (gRecordInfo.kernelVersion) {
-            rows.push(['Kernel Version', gRecordInfo.kernelVersion]);
+            rows.push([t('info.kernel'), gRecordInfo.kernelVersion]);
         }
         if (gRecordInfo.recordCmdline) {
-            rows.push(['Record cmdline', gRecordInfo.recordCmdline]);
+            rows.push([t('info.cmdline'), gRecordInfo.recordCmdline]);
         }
-        rows.push(['Total Samples', '' + gRecordInfo.totalSamples]);
+        rows.push([t('info.total_samples'), '' + gRecordInfo.totalSamples]);
 
         let data = new google.visualization.DataTable();
         data.addColumn('string', '');
@@ -362,6 +375,13 @@ class RecordFileView {
         });
     }
 }
+
+// Google Charts' own colours, in its order, given to the pie so the HTML legend matches.
+const PIE_COLORS = ['#3366cc', '#dc3912', '#ff9900', '#109618', '#990099', '#0099c6',
+    '#dd4477', '#66aa00', '#b82e2e', '#316395', '#994499', '#22aa99', '#aaaa11', '#6633cc',
+    '#e67300', '#8b0707', '#651067', '#329262', '#5574a6', '#3b3eac', '#b77322', '#16d620',
+    '#b91383', '#f4359e', '#9c5935', '#a9c413', '#2a778d', '#668d1c', '#bea413', '#0c5922',
+    '#743411'];
 
 // Show pieChart of event count percentage of each process, thread, library and function.
 class ChartView {
@@ -413,17 +433,24 @@ class ChartView {
 
     _selectHandler(chart) {
         let selectedItem = chart.getSelection()[0];
-        if (selectedItem) {
-            let state = this._getState();
-            if (state == this.states.SHOW_EVENT_INFO) {
-                this.processInfo = this.eventInfo.processes[selectedItem.row];
-            } else if (state == this.states.SHOW_PROCESS_INFO) {
-                this.threadInfo = this.processInfo.threads[selectedItem.row];
-            } else if (state == this.states.SHOW_THREAD_INFO) {
-                this.libInfo = this.threadInfo.libs[selectedItem.row];
-            }
-            this.draw();
+        if (selectedItem && selectedItem.row !== null && selectedItem.row !== undefined) {
+            this._drill(selectedItem.row);
         }
+    }
+
+    // Look inside the row-th slice (process -> thread -> library); functions are the last.
+    _drill(row) {
+        let state = this._getState();
+        if (state == this.states.SHOW_EVENT_INFO) {
+            this.processInfo = this.eventInfo.processes[row];
+        } else if (state == this.states.SHOW_PROCESS_INFO) {
+            this.threadInfo = this.processInfo.threads[row];
+        } else if (state == this.states.SHOW_THREAD_INFO) {
+            this.libInfo = this.threadInfo.libs[row];
+        } else {
+            return;
+        }
+        this.draw();
     }
 
     draw() {
@@ -439,18 +466,18 @@ class ChartView {
     _drawTitle() {
         // Draw a table of 'Name', 'Event Count'.
         let rows = [];
-        rows.push(['Event Type: ' + this.eventInfo.eventName,
+        rows.push([t('label.event_type', this.eventInfo.eventName),
                    this.getSampleWeight(this.eventInfo.eventCount)]);
         if (this.processInfo) {
-            rows.push(['Process: ' + getProcessName(this.processInfo.pid),
+            rows.push([t('label.process', getProcessName(this.processInfo.pid)),
                        this.getSampleWeight(this.processInfo.eventCount)]);
         }
         if (this.threadInfo) {
-            rows.push(['Thread: ' + getThreadName(this.threadInfo.tid),
+            rows.push([t('label.thread', getThreadName(this.threadInfo.tid)),
                        this.getSampleWeight(this.threadInfo.eventCount)]);
         }
         if (this.libInfo) {
-            rows.push(['Library: ' + getLibName(this.libInfo.libId),
+            rows.push([t('label.library', getLibName(this.libInfo.libId)),
                        this.getSampleWeight(this.libInfo.eventCount)]);
         }
         let data = new google.visualization.DataTable();
@@ -472,69 +499,124 @@ class ChartView {
             },
         });
         if (this._getState() != this.states.SHOW_EVENT_INFO) {
-            $('<button type="button" class="btn btn-primary">Back</button>').appendTo(this.div)
+            $('<button type="button" class="btn btn-primary ml-3 mb-2">').text(t('btn.back')).appendTo(this.div)
                 .click(() => this._goBack());
         }
     }
 
+    // The pie and its legend: the legend is HTML (Google's cuts long names and pages with
+    // arrows), every row with its full name, share and count, in the slices' colours and
+    // order, in a box that scrolls; under the pie when the window is narrow.
     _drawPieChart() {
         let state = this._getState();
         let title = null;
-        let firstColumn = null;
-        let rows = [];
-        let thisObj = this;
-        function getItem(name, eventCount, totalEventCount) {
-            let sampleWeight = thisObj.getSampleWeight(eventCount);
-            let percent = (eventCount * 100.0 / totalEventCount).toFixed(2) + '%';
-            return [name, eventCount, getHtml('pre', {text: name}) +
-                        getHtml('b', {text: `${sampleWeight} (${percent})`})];
-        }
-
+        let items = [];
+        let total = 0;
         if (state == this.states.SHOW_EVENT_INFO) {
-            title = 'Processes in event type ' + this.eventInfo.eventName;
-            firstColumn = 'Process';
+            title = t('chart.processes', this.eventInfo.eventName);
+            total = this.eventInfo.eventCount;
             for (let process of this.eventInfo.processes) {
-                rows.push(getItem('Process: ' + getProcessName(process.pid), process.eventCount,
-                                  this.eventInfo.eventCount));
+                items.push([t('label.process', getProcessName(process.pid)), process.eventCount]);
             }
         } else if (state == this.states.SHOW_PROCESS_INFO) {
-            title = 'Threads in process ' + getProcessName(this.processInfo.pid);
-            firstColumn = 'Thread';
+            title = t('chart.threads', getProcessName(this.processInfo.pid));
+            total = this.processInfo.eventCount;
             for (let thread of this.processInfo.threads) {
-                rows.push(getItem('Thread: ' + getThreadName(thread.tid), thread.eventCount,
-                                  this.processInfo.eventCount));
+                items.push([t('label.thread', getThreadName(thread.tid)), thread.eventCount]);
             }
         } else if (state == this.states.SHOW_THREAD_INFO) {
-            title = 'Libraries in thread ' + getThreadName(this.threadInfo.tid);
-            firstColumn = 'Library';
+            title = t('chart.libraries', getThreadName(this.threadInfo.tid));
+            total = this.threadInfo.eventCount;
             for (let lib of this.threadInfo.libs) {
-                rows.push(getItem('Library: ' + getLibName(lib.libId), lib.eventCount,
-                                  this.threadInfo.eventCount));
+                items.push([t('label.library', getLibName(lib.libId)), lib.eventCount]);
             }
         } else if (state == this.states.SHOW_LIB_INFO) {
-            title = 'Functions in library ' + getLibName(this.libInfo.libId);
-            firstColumn = 'Function';
+            title = t('chart.functions', getLibName(this.libInfo.libId));
+            total = this.libInfo.eventCount;
             for (let func of this.libInfo.functions) {
-                rows.push(getItem('Function: ' + getFuncName(func.f), func.c[1],
-                                  this.libInfo.eventCount));
+                items.push([t('label.function', getFuncName(func.f)), func.c[1]]);
             }
         }
+        let percentOf = (count) => (total > 0 ? count * 100.0 / total : 0).toFixed(2) + '%';
         let data = new google.visualization.DataTable();
-        data.addColumn('string', firstColumn);
-        data.addColumn('number', 'EventCount');
+        data.addColumn('string', t('col.function'));
+        data.addColumn('number', t('col.event_count'));
         data.addColumn({type: 'string', role: 'tooltip', p: {html: true}});
-        data.addRows(rows);
+        data.addRows(items.map(([name, count]) => [name, count,
+            getHtml('pre', {text: name}) +
+            getHtml('b', {text: `${this.getSampleWeight(count)} (${percentOf(count)})`})]));
+        let colors = items.map((_, i) => PIE_COLORS[i % PIE_COLORS.length]);
 
-        let wrapperDiv = $('<div>');
-        wrapperDiv.appendTo(this.div);
-        let chart = new google.visualization.PieChart(wrapperDiv.get(0));
-        chart.draw(data, {
-            title: title,
-            width: 1000,
-            height: 600,
-            tooltip: {isHtml: true},
+        $('<h6 class="pieTitle">').text(title).appendTo(this.div);
+        let box = $('<div class="pieBox">').appendTo(this.div);
+        let chartDiv = $('<div class="pieChart">').appendTo(box);
+        let legendWrap = $('<div class="pieLegendWrap">').appendTo(box);
+        if (state != this.states.SHOW_LIB_INFO) {
+            $('<div class="pieHint">').text(t('chart.legend_hint')).appendTo(legendWrap);
+        }
+        let legend = $('<div class="pieLegend">').appendTo(legendWrap);
+        items.forEach(([name, count], i) => {
+            let row = $('<div class="pieLegendRow">').attr('data-row', i).appendTo(legend);
+            $('<span class="pieSwatch">').css('background', colors[i]).appendTo(row);
+            $('<span class="pieName">').text(name).appendTo(row);
+            $('<span class="pieValue">')
+                .text(`${percentOf(count)} · ${this.getSampleWeight(count)}`).appendTo(row);
         });
+
+        let chart = new google.visualization.PieChart(chartDiv.get(0));
+        let options = {
+            colors: colors,
+            legend: 'none',
+            tooltip: {isHtml: true},
+            // Every slice drawn: a slice per legend row (the default puts small ones in "Other").
+            sliceVisibilityThreshold: 0,
+            pieSliceText: 'percentage',
+            // A margin round the pie so no label is cut.
+            chartArea: {left: 24, top: 24, right: 24, bottom: 24, width: '100%', height: '100%'},
+            height: 480,
+        };
+        let drawChart = () => chart.draw(data, options);
+        drawChart();
         google.visualization.events.addListener(chart, 'select', () => this._selectHandler(chart));
+        google.visualization.events.addListener(chart, 'onmouseover', (e) => {
+            legend.find('.pieLegendRow').removeClass('active');
+            let row = legend.find(`.pieLegendRow[data-row="${e.row}"]`).addClass('active');
+            if (row.length) {
+                let top = row.position().top + legend.scrollTop();
+                if (top < legend.scrollTop() || top > legend.scrollTop() + legend.height() - row.outerHeight()) {
+                    legend.scrollTop(top - legend.height() / 2);
+                }
+            }
+        });
+        google.visualization.events.addListener(chart, 'onmouseout', () => {
+            legend.find('.pieLegendRow').removeClass('active');
+        });
+        legend.find('.pieLegendRow')
+            .on('mouseenter', function () {
+                $(this).addClass('active');
+                chart.setSelection([{row: Number($(this).attr('data-row'))}]);
+            })
+            .on('mouseleave', function () {
+                $(this).removeClass('active');
+                chart.setSelection([]);
+            })
+            .on('click', (e) => this._drill(Number($(e.currentTarget).attr('data-row'))));
+        // Fit the pie to its box again when the window changes size.
+        let lastWidth = chartDiv.width();
+        let onResize = () => {
+            if (!$.contains(document, chartDiv.get(0))) {
+                $(window).off('resize', onResize);
+                $(document).off('shown.bs.tab', onResize);
+                return;
+            }
+            if (chartDiv.is(':visible') && chartDiv.width() != lastWidth) {
+                lastWidth = chartDiv.width();
+                drawChart();
+            }
+        };
+        $(window).on('resize', onResize);
+        // A pie drawn in a hidden event tab is drawn again at its size when the tab shows.
+        $(document).on('shown.bs.tab', onResize);
     }
 }
 
@@ -564,11 +646,11 @@ class SampleTableTab {
     draw() {
         let views = [];
         createPromise()
-            .then(updateProgress('Draw SampleTable...', 0))
+            .then(updateProgress(t('progress.sample'), 0))
             .then(wait(() => {
                 this.div.empty();
                 if (noCallchain()) {
-                    this.div.append(noCallchainNotice('點函式看到的呼叫者／被呼叫者（callers／callees）只有函式本身'));
+                    this.div.append(noCallchainNotice('sample.no_callchain'));
                 }
                 views = createViewsForEvents(this.div, (div, eventInfo) => {
                     return new SampleTableView(div, eventInfo);
@@ -585,10 +667,10 @@ class SampleTableTab {
 class SampleTableWeightSelectorView {
     constructor(divContainer, eventInfo, onSelectChange) {
         let options = new Map();
-        options.set('percent', 'Show percentage of event count');
-        options.set('event_count', 'Show event count');
+        options.set('percent', t('opt.percent'));
+        options.set('event_count', t('opt.count'));
         if (isClockEvent(eventInfo)) {
-            options.set('event_count_in_ms', 'Show event count in milliseconds');
+            options.set('event_count_in_ms', t('opt.count_ms'));
         }
         let buttons = [];
         options.forEach((value, key) => {
@@ -672,9 +754,10 @@ class SampleTableView {
                 let sampleWeightSuffix = this.selectorView.getSampleWeightSuffix();
                 // Draw a table of 'Total', 'Self', 'Samples', 'Process', 'Thread', 'Library',
                 // 'Function'.
-                let valueSuffix = sampleWeightSuffix.length > 0 ? `(in${sampleWeightSuffix})` : '';
-                let titles = ['Total' + valueSuffix, 'Self' + valueSuffix, 'Samples', 'Process',
-                              'Thread', 'Library', 'Function', 'HideKey'];
+                let valueSuffix = sampleWeightSuffix.length > 0 ? t('col.unit', sampleWeightSuffix.trim()) : '';
+                let titles = [t('col.total') + valueSuffix, t('col.self') + valueSuffix,
+                              t('col.samples'), t('col.process'), t('col.thread'),
+                              t('col.library'), t('col.function'), 'HideKey'];
                 this.tableDiv.append(`
                     <table cellspacing="0" class="table table-striped table-bordered"
                         style="width:100%">
@@ -688,10 +771,10 @@ class SampleTableView {
                         let threadName = getThreadName(thread.tid);
                         for (let [k, lib] of thread.libs.entries()) {
                             let libName = getLibName(lib.libId);
-                            for (let [t, func] of lib.functions.entries()) {
+                            for (let [f, func] of lib.functions.entries()) {
                                 let totalValue = getSampleWeight(func.c[2]);
                                 let selfValue = getSampleWeight(func.c[1]);
-                                let key = [i, j, k, t].join('_');
+                                let key = [i, j, k, f].join('_');
                                 data.push([totalValue, selfValue, func.c[0], processName,
                                            threadName, libName, getFuncName(func.f), key])
                            }
@@ -711,6 +794,17 @@ class SampleTableView {
                     columnDefs: [
                         { orderSequence: [ 'desc' ], className: 'textRight', targets: [0, 1, 2] },
                     ],
+                    language: {
+                        search: t('dt.search'),
+                        lengthMenu: t('dt.length'),
+                        info: t('dt.info'),
+                        infoEmpty: t('dt.info_empty'),
+                        infoFiltered: t('dt.info_filtered'),
+                        zeroRecords: t('dt.zero'),
+                        emptyTable: t('dt.empty'),
+                        paginate: {first: t('dt.first'), last: t('dt.last'),
+                                   next: t('dt.next'), previous: t('dt.previous')},
+                    },
                 });
                 dataTable.column(7).visible(false);
 
@@ -737,7 +831,7 @@ class SampleTableView {
 
     onSampleWeightChange() {
         createPromise()
-            .then(updateProgress('Draw SampleTable...', 0))
+            .then(updateProgress(t('progress.sample'), 0))
             .then(() => this._drawSampleTable(100))
             .then(hideProgress());
     }
@@ -753,11 +847,11 @@ class FlameGraphTab {
     draw() {
         let views = [];
         createPromise()
-            .then(updateProgress('Draw Flamegraph...', 0))
+            .then(updateProgress(t('progress.flame'), 0))
             .then(wait(() => {
                 this.div.empty();
                 if (noCallchain()) {
-                    this.div.append(noCallchainNotice('火焰圖只有一層'));
+                    this.div.append(noCallchainNotice('flame.no_callchain'));
                 }
                 views = createViewsForEvents(this.div, (div, eventInfo) => {
                     return new FlameGraphViewList(div, eventInfo);
@@ -785,8 +879,8 @@ function noCallchain() {
     return gRecordInfo.samplesWithCallchain === 0 && gRecordInfo.totalSamples > 0;
 }
 
-function noCallchainNotice(what) {
-    return `<div class="alert alert-warning ml-3 mr-3" role="alert">這次錄製沒有開呼叫圖（--call-graph），所以${what}；要看呼叫堆疊請把「呼叫圖」設成 dwarf 或 fp 重錄。</div>`;
+function noCallchainNotice(key) {
+    return `<div class="alert alert-warning ml-3 mr-3" role="alert">${t(key)}</div>`;
 }
 
 // Show FlameGraphs for samples in an event type, used in FlameGraphTab.
@@ -829,9 +923,8 @@ class FlameGraphViewList {
                 let process = this.eventInfo.processes[pId];
                 let thread = process.threads[tId];
                 if (i >= this.flamegraphs.length) {
-                    let title = `Process ${getProcessName(process.pid)} ` +
-                                `Thread ${getThreadName(thread.tid)} ` +
-                                `(Samples: ${thread.sampleCount})`;
+                    let title = t('flame.title', getProcessName(process.pid),
+                                  getThreadName(thread.tid), thread.sampleCount);
                     let totalCount = {countForProcess: process.eventCount,
                                       countForThread: thread.eventCount};
                     let flamegraph = new FlameGraphView(this.flamegraphDiv, title, totalCount,
@@ -850,11 +943,11 @@ class FlameGraphViewList {
                 if (!this.moreButton) {
                     this.div.append(`
                         <div style="text-align:center">
-                            <button type="button" class="btn btn-primary">More</button>
+                            <button type="button" class="btn btn-primary">${t('btn.more')}</button>
                         </div>`);
                     this.moreButton = this.div.children().last().find('button');
                     this.moreButton.click(() => {
-                        createPromise().then(updateProgress('Draw FlameGraph...', 0))
+                        createPromise().then(updateProgress(t('progress.flame'), 0))
                             .then(() => this._drawMoreFlameGraphs(10, 100))
                             .then(hideProgress());
                     });
@@ -887,7 +980,7 @@ class FlameGraphViewList {
     }
 
     onSampleWeightChange() {
-        createPromise().then(updateProgress('Draw FlameGraph...', 0))
+        createPromise().then(updateProgress(t('progress.flame'), 0))
             .then(() => this.drawDetails(this.flamegraphs, 100))
             .then(hideProgress());
     }
@@ -898,7 +991,7 @@ class FlameGraphViewList {
 // 2. Show the annotated source code of the function.
 class FunctionTab {
     static showFunction(eventInfo, processInfo, threadInfo, lib, func) {
-        let title = 'Function';
+        let title = t('col.function');
         let tab = gTabs.findTab(title);
         if (!tab) {
             tab = gTabs.addTab(title, new FunctionTab());
@@ -932,7 +1025,7 @@ class FunctionTab {
             return;
         }
         createPromise()
-            .then(updateProgress("Draw Function...", 0))
+            .then(updateProgress(t('progress.function'), 0))
             .then(wait(() => {
                 this.div.empty();
                 this._drawTitle();
@@ -958,26 +1051,26 @@ class FunctionTab {
                 let totalCount = {countForProcess: this.processInfo.eventCount,
                                   countForThread: this.threadInfo.eventCount};
                 let callgraphView = new FlameGraphView(
-                    this.div, `Functions called by ${funcName}`, totalCount,
+                    this.div, t('func.called_by', funcName), totalCount,
                     getNodesMatchingFuncId(this.threadInfo.g), false);
                 callgraphView.draw();
                 this.views.push(callgraphView);
                 let reverseCallgraphView = new FlameGraphView(
-                    this.div, `Functions calling ${funcName}`, totalCount,
+                    this.div, t('func.calling', funcName), totalCount,
                     getNodesMatchingFuncId(this.threadInfo.rg), true);
                 reverseCallgraphView.draw();
                 this.views.push(reverseCallgraphView);
                 let sourceFiles = collectSourceFilesForFunction(this.func);
                 if (sourceFiles) {
                     this.div.append(getHtml('hr'));
-                    this.div.append(getHtml('b', {text: 'SourceCode:'}) + '<br/>');
+                    this.div.append(getHtml('b', {text: t('func.source')}) + '<br/>');
                     this.views.push(new SourceCodeView(this.div, sourceFiles, totalCount));
                 }
 
                 let disassembly = collectDisassemblyForFunction(this.func);
                 if (disassembly) {
                     this.div.append(getHtml('hr'));
-                    this.div.append(getHtml('b', {text: 'Disassembly:'}) + '<br/>');
+                    this.div.append(getHtml('b', {text: t('func.disassembly')}) + '<br/>');
                     this.views.push(new DisassemblyView(this.div, disassembly, totalCount));
                 }
             }))
@@ -996,11 +1089,11 @@ class FunctionTab {
         let funcName = getFuncName(this.func.f);
         // Draw a table of 'Name', 'Value'.
         let rows = [];
-        rows.push(['Event Type', eventName]);
-        rows.push(['Process', processName]);
-        rows.push(['Thread', threadName]);
-        rows.push(['Library', libName]);
-        rows.push(['Function', getHtml('pre', {text: funcName})]);
+        rows.push([t('col.event_type'), eventName]);
+        rows.push([t('col.process'), processName]);
+        rows.push([t('col.thread'), threadName]);
+        rows.push([t('col.library'), libName]);
+        rows.push([t('col.function'), getHtml('pre', {text: funcName})]);
         let data = new google.visualization.DataTable();
         data.addColumn('string', '');
         data.addColumn('string', '');
@@ -1023,7 +1116,7 @@ class FunctionTab {
 
     onSampleWeightChange() {
         createPromise()
-            .then(updateProgress("Draw Function...", 0))
+            .then(updateProgress(t('progress.function'), 0))
             .then(() => this.drawDetails(100))
             .then(hideProgress());
     }
@@ -1048,14 +1141,12 @@ class FunctionTab {
 class SampleWeightSelectorView {
     constructor(divContainer, eventInfo, onSelectChange) {
         let options = new Map();
-        options.set('percent_to_all', 'Show percentage of event count relative to all processes');
-        options.set('percent_to_process',
-                    'Show percentage of event count relative to the current process');
-        options.set('percent_to_thread',
-                    'Show percentage of event count relative to the current thread');
-        options.set('event_count', 'Show event count');
+        options.set('percent_to_all', t('opt.percent_all'));
+        options.set('percent_to_process', t('opt.percent_process'));
+        options.set('percent_to_thread', t('opt.percent_thread'));
+        options.set('event_count', t('opt.count'));
         if (isClockEvent(eventInfo)) {
-            options.set('event_count_in_ms', 'Show event count in milliseconds');
+            options.set('event_count_in_ms', t('opt.count_ms'));
         }
         let buttons = [];
         options.forEach((value, key) => {
@@ -1311,7 +1402,7 @@ class FlameGraphView {
         this.svgStr.push(`<rect id="zoom_rect_${this.id}" style="display:none;stroke:rgb(0,0,0);"
         rx="10" ry="10" x="10" y="10" width="80" height="30"
         fill="rgb(255,255,255)"/>
-         <text id="zoom_text_${this.id}" x="19" y="30" style="display:none">Zoom out</text>`);
+         <text id="zoom_text_${this.id}" x="19" y="30" style="display:none">${t('flame.zoom_out')}</text>`);
     }
 
     _renderInfoNode() {
@@ -1337,7 +1428,7 @@ class FlameGraphView {
         this.svgStr.push(`<rect style="stroke:rgb(0,0,0); rx="10" ry="10"
                          x="1150" y="10" width="80" height="30"
                          fill="rgb(255,255,255)" class="search"/>
-                         <text x="1160" y="30" class="search">Search</text>`);
+                         <text x="1160" y="30" class="search">${t('flame.search')}</text>`);
     }
 
     _adjustTextSizeForNode(g) {
@@ -1465,7 +1556,7 @@ class FlameGraphView {
 
     _enableSearch() {
         this.svg.find('.search').css('cursor', 'pointer').click(() => {
-            let term = prompt('Search for:', '');
+            let term = prompt(t('flame.search_for'), '');
             if (!term) {
                 this.svg.find('g > rect[ofill]').each(function() {
                     this.attributes['fill'].value = this.attributes['ofill'].value;
@@ -1612,10 +1703,10 @@ class SourceCodeView {
             }
 
             let data = new google.visualization.DataTable();
-            data.addColumn('string', 'Line');
-            data.addColumn('string', 'Total');
-            data.addColumn('string', 'Self');
-            data.addColumn('string', 'Code');
+            data.addColumn('string', t('col.line'));
+            data.addColumn('string', t('col.total'));
+            data.addColumn('string', t('col.self'));
+            data.addColumn('string', t('col.code'));
             data.addRows(rows);
             data.setColumnProperty(0, 'className', 'colForLine');
             data.setColumnProperty(1, 'className', 'colForCount');
@@ -1707,9 +1798,9 @@ class DisassemblyView {
             rows.push([totalValue, selfValue, code]);
         }
         let data = new google.visualization.DataTable();
-        data.addColumn('string', 'Total');
-        data.addColumn('string', 'Self');
-        data.addColumn('string', 'Code');
+        data.addColumn('string', t('col.total'));
+        data.addColumn('string', t('col.self'));
+        data.addColumn('string', t('col.code'));
         data.addRows(rows);
         data.setColumnProperty(0, 'className', 'colForCount');
         data.setColumnProperty(1, 'className', 'colForCount');
@@ -1736,7 +1827,7 @@ class FrameGraphTab {
         this.div.empty();
         // Target FPS control
         let controlDiv = $('<div class="ml-3 mt-2 mb-2">').appendTo(this.div);
-        controlDiv.append('<label class="mr-2"><b>Target FPS:</b></label>');
+        controlDiv.append(`<label class="mr-2"><b>${t('frame.target_fps')}</b></label>`);
         let fpsInput = $('<input type="number" value="60" min="1" max="240" style="width:80px" class="form-control d-inline-block">');
         fpsInput.appendTo(controlDiv);
         this.targetFps = 60;
@@ -1755,9 +1846,9 @@ class FrameGraphTab {
         // Create one FrameGraphView per thread across all events.
         for (let eventData of gFrameGraphData) {
             for (let threadData of eventData.threads) {
-                let title = `${eventData.eventName} — ${threadData.threadName} ` +
-                            `(pid:${threadData.pid} tid:${threadData.tid}) ` +
-                            `marker: ${threadData.markerFunc} — ${threadData.frames.length} frames`;
+                let title = t('frame.view_title', eventData.eventName, threadData.threadName,
+                              threadData.pid, threadData.tid, threadData.markerFunc,
+                              threadData.frames.length);
                 let view = new FrameGraphView(this.div, title, threadData, this.targetFps);
                 view.draw();
                 this.views.push(view);
@@ -1908,12 +1999,11 @@ class FrameGraphView {
         let badCount = this.badFrames.length;
 
         this.div.append(`<p><b>${this.title}</b></p>`);
-        this.div.append(`<p class="ml-3">Total frames: ${totalFrames} | ` +
-            `Good: ${goodCount} (≤${frameBudgetMs}ms) | ` +
-            `Bad: <span style="color:red">${badCount}</span> (&gt;${frameBudgetMs}ms)</p>`);
+        this.div.append(`<p class="ml-3">` + t('frame.summary', totalFrames, goodCount,
+            frameBudgetMs, `<span style="color:red">${badCount}</span>`) + `</p>`);
 
         if (totalFrames === 0) {
-            this.div.append('<p class="ml-3 text-muted">No frames detected.</p>');
+            this.div.append(`<p class="ml-3 text-muted">${t('frame.none')}</p>`);
             return;
         }
 
@@ -1921,7 +2011,7 @@ class FrameGraphView {
         // Find the matching thread in sampleInfo.
         let callTree = this._findCallTree();
         if (!callTree) {
-            this.div.append('<p class="ml-3 text-muted">No matching call tree found in sample data.</p>');
+            this.div.append(`<p class="ml-3 text-muted">${t('frame.no_tree')}</p>`);
             return;
         }
 
@@ -1957,7 +2047,7 @@ class FrameGraphView {
         // Unzoom, info, search controls.
         this.svgStr.push(`<rect id="fg_zoom_rect_${this.id}" style="display:none;stroke:rgb(0,0,0);"
             rx="10" ry="10" x="10" y="10" width="80" height="30" fill="rgb(255,255,255)"/>
-            <text id="fg_zoom_text_${this.id}" x="19" y="30" style="display:none">Zoom out</text>`);
+            <text id="fg_zoom_text_${this.id}" x="19" y="30" style="display:none">${t('flame.zoom_out')}</text>`);
 
         this.svgStr.push(`<clipPath id="fg_info_clip_${this.id}">
             <rect rx="10" ry="10" x="120" y="10" width="789" height="30" fill="rgb(255,255,255)"/>
@@ -1970,7 +2060,7 @@ class FrameGraphView {
 
         this.svgStr.push(`<rect style="stroke:rgb(0,0,0);" rx="10" ry="10" x="1150" y="10" width="80" height="30"
             fill="rgb(255,255,255)" class="fg-search"/>
-            <text x="1160" y="30" class="fg-search">Search</text>`);
+            <text x="1160" y="30" class="fg-search">${t('flame.search')}</text>`);
 
         this.svgStr.push('</svg></div>');
 
@@ -2266,7 +2356,7 @@ class FrameGraphView {
 
     _enableSearch() {
         this.svg.find('.fg-search').css('cursor', 'pointer').click(() => {
-            let term = prompt('Search for:', '');
+            let term = prompt(t('flame.search_for'), '');
             if (!term) {
                 this.svg.find('g > rect[ofill]').each(function() {
                     this.attributes['fill'].value = this.attributes['ofill'].value;
@@ -2340,15 +2430,15 @@ class FrameGraphView {
         let sorted = stat.frameValues.slice().sort((a, b) => a.frameIdx - b.frameIdx);
 
         let data = new google.visualization.DataTable();
-        data.addColumn('number', 'Frame');
+        data.addColumn('number', t('col.frame'));
         data.addColumn('number', 'ms');
         for (let fv of sorted) {
             data.addRow([fv.frameIdx, fv.valueMs]);
         }
         let chart = new google.visualization.LineChart(chartDiv[0]);
         chart.draw(data, {
-            title: funcName + ' \u2014 Per-Frame Execution Time',
-            hAxis: {title: 'Frame'},
+            title: t('frame.per_frame', funcName),
+            hAxis: {title: t('col.frame')},
             vAxis: {title: 'ms'},
             legend: 'none',
             pointSize: 1,
@@ -2382,14 +2472,14 @@ function initGlobalObjects() {
 
 function createTabs() {
     gTabs = new TabManager($('div#report_content'));
-    gTabs.addTab('Chart Statistics', new ChartStatTab());
-    gTabs.addTab('Sample Table', new SampleTableTab());
-    gTabs.addTab('Flamegraph', new FlameGraphTab());
+    gTabs.addTab(t('tab.chart'), new ChartStatTab());
+    gTabs.addTab(t('tab.sample'), new SampleTableTab());
+    gTabs.addTab(t('tab.flame'), new FlameGraphTab());
     if ($('div#mips_summary').length > 0) {
-        gTabs.addTab('MIPS 比較', new MipsTab());
+        gTabs.addTab(t('tab.mips'), new MipsTab());
     }
     if (gFrameGraphData.length > 0) {
-        gTabs.addTab('FrameGraph', new FrameGraphTab());
+        gTabs.addTab(t('tab.frame'), new FrameGraphTab());
     }
 }
 
@@ -2438,14 +2528,14 @@ function wait(functionCall) {
 }
 
 createPromise()
-    .then(updateProgress('Load page...', 0))
+    .then(updateProgress(t('progress.load'), 0))
     .then(waitDocumentReady)
-    .then(updateProgress('Parse Json data...', 20))
+    .then(updateProgress(t('progress.parse'), 20))
     .then(wait(initGlobalObjects))
-    .then(updateProgress('Create tabs...', 30))
+    .then(updateProgress(t('progress.tabs'), 30))
     .then(wait(createTabs))
-    .then(updateProgress('Draw ChartStat...', 40))
-    .then(() => gTabs.setActiveAsync('Chart Statistics'))
+    .then(updateProgress(t('progress.chart'), 40))
+    .then(() => gTabs.setActiveAsync(t('tab.chart')))
     .then(updateProgress(null, 100))
     .then(hideProgress());
 })();

@@ -21,6 +21,7 @@ use std::collections::BTreeMap;
 
 use serde::Serialize;
 
+use crate::i18n::{t, tf};
 use crate::mips::{CountsRow, ExtraColumn, MipsCounts};
 
 /// Rows compared by default.
@@ -172,7 +173,7 @@ fn side(label: String, input: &Input) -> Side {
 }
 
 fn target_label(index: usize) -> String {
-    format!("對照 {}", index + 1)
+    tf("cmp.target", &[&(index + 1)])
 }
 
 fn presence(in_base: bool, in_targets: &[bool]) -> String {
@@ -181,20 +182,21 @@ fn presence(in_base: bool, in_targets: &[bool]) -> String {
     if present == total {
         return String::new();
     }
-    let have: Vec<String> = std::iter::once(("基準".to_owned(), in_base))
+    let have: Vec<String> = std::iter::once((t("cmp.base").to_owned(), in_base))
         .chain(in_targets.iter().enumerate().map(|(i, p)| (target_label(i), *p)))
         .filter(|(_, p)| *p)
         .map(|(label, _)| label)
         .collect();
-    let lack: Vec<String> = std::iter::once(("基準".to_owned(), in_base))
+    let lack: Vec<String> = std::iter::once((t("cmp.base").to_owned(), in_base))
         .chain(in_targets.iter().enumerate().map(|(i, p)| (target_label(i), *p)))
         .filter(|(_, p)| !*p)
         .map(|(label, _)| label)
         .collect();
+    let sep = t("cmp.list_sep");
     if have.len() <= lack.len() {
-        format!("僅{}", have.join("、"))
+        tf("cmp.only", &[&have.join(sep)])
     } else {
-        format!("缺 {}", lack.join("、"))
+        tf("cmp.lack", &[&lack.join(sep)])
     }
 }
 
@@ -321,34 +323,30 @@ pub fn compare(
     let all = || std::iter::once(base).chain(targets.iter());
     let by_cycles = all().all(|input| input.counts.cycle_event.is_some());
     let mut notes = Vec::new();
-    let labels: Vec<String> = std::iter::once("基準".to_owned())
+    let labels: Vec<String> = std::iter::once(t("cmp.base").to_owned())
         .chain((0..targets.len()).map(target_label))
         .collect();
     for (label, input) in labels.iter().zip(all()) {
         let counts = input.counts;
         let events = counts.events.join(", ");
         if counts.instruction_event.is_none() {
-            notes.push(format!(
-                "{label} 沒有 instructions 事件（錄到：{events}），算不出 MIPS、IPC 與 CPI；錄製時 Events 選 cpu-cycles,instructions。"
-            ));
+            notes.push(tf("cmp.no_instructions", &[label, &events]));
         }
         if counts.cycle_event.is_none() {
-            notes.push(format!(
-                "{label} 沒有 cpu-cycles 事件（錄到：{events}），算不出 MCPS、IPC 與 CPI；錄製時 Events 選 cpu-cycles,instructions。"
-            ));
+            notes.push(tf("cmp.no_cycles", &[label, &events]));
         }
     }
     if !by_cycles {
-        notes.push("不是每份錄製都有 cycles：負載改用 MIPS 排序。".into());
+        notes.push(t("cmp.by_mips").into());
     }
     let seconds: Vec<f64> = all().map(|input| input.counts.duration_s).collect();
     let (shortest, longest) = seconds
         .iter()
         .fold((f64::MAX, 0.0f64), |(lo, hi), s| (lo.min(*s), hi.max(*s)));
     if longest - shortest > 0.5 {
-        notes.push(format!(
-            "錄製長度不同（{:.1}～{:.1} 秒）：MIPS／MCPS 都是每秒的量，可以直接比。",
-            shortest, longest
+        notes.push(tf(
+            "cmp.lengths",
+            &[&format!("{shortest:.1}"), &format!("{longest:.1}")],
         ));
     }
     let threads = fill_missing_processes(
@@ -366,7 +364,7 @@ pub fn compare(
     let extra_columns =
         crate::mips::extra_columns(all().flat_map(|input| input.counts.events.iter().map(String::as_str)));
     Comparison {
-        base: side("基準".into(), base),
+        base: side(t("cmp.base").into(), base),
         targets: targets
             .iter()
             .enumerate()
@@ -436,17 +434,18 @@ fn metric_delta(cell: &TargetCell, index: usize) -> Delta {
 /// Column headers of the flat (CSV / App) table: name, presence, then per metric the base
 /// and each target's value, difference and %.
 pub fn headers(c: &Comparison) -> Vec<String> {
-    let mut headers = vec!["名稱".to_owned(), "狀態".to_owned()];
+    let mut headers = vec![t("cmp.name").to_owned(), t("cmp.status").to_owned()];
     for (name, unit, _) in metrics(c) {
         let name = if unit.is_empty() { name } else { format!("{name} {unit}") };
-        headers.push(format!("基準 {name}"));
+        headers.push(format!("{} {name}", c.base.label));
         for target in &c.targets {
-            headers.push(format!("{} {name}", target.label));
-            headers.push(format!("{} {name} 差", target.label));
-            headers.push(format!("{} {name} 差 %", target.label));
+            let column = format!("{} {name}", target.label);
+            headers.push(column.clone());
+            headers.push(tf("cmp.diff", &[&column]));
+            headers.push(tf("cmp.diff_pct", &[&column]));
         }
     }
-    headers.push("負載".into());
+    headers.push(t("cmp.load").into());
     headers
 }
 
@@ -470,7 +469,7 @@ pub fn cells(c: &Comparison, row: &CompareRow) -> Vec<String> {
 /// each target in it (value, then difference and % under it).
 pub fn html(c: &Comparison) -> String {
     let mut out = String::from(
-        r#"<!DOCTYPE html><html><head><meta charset="utf-8"><title>SimplePerf 比較</title><style>
+        r#"<!DOCTYPE html><html lang="{lang}"><head><meta charset="utf-8"><title>{title}</title><style>
 body{font-family:"Segoe UI","Microsoft JhengHei",sans-serif;margin:16px;color:#222}
 table{border-collapse:collapse;margin:8px 0 20px}th,td{border:1px solid #ccc;padding:3px 6px;font-size:13px}
 th{background:#f0f0f0;position:sticky;top:0}td.n{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
@@ -478,8 +477,13 @@ td.n small{display:block;color:#666}small.up{color:#b00020!important}small.down{
 tr.only td{background:#fff8e1}pre{margin:0;white-space:pre-wrap}th.g{border-left:2px solid #999}td.g{border-left:2px solid #999}
 .scroll{overflow-x:auto;max-width:100%}.scroll table{margin-bottom:4px}.scroll td:first-child{position:sticky;left:0;background:#fff;z-index:1}.scroll tr.only td:first-child{background:#fff8e1}.scroll thead tr:first-child th:first-child{left:0;z-index:2}
 .notes li{color:#8a5a00}code{background:#f4f4f4;padding:0 3px}
-</style></head><body><h2>SimplePerf 比較</h2><table><thead><tr><th></th><th>名稱</th><th>檔案</th><th>秒數</th><th>instructions</th><th>cycles</th></tr></thead><tbody>"#,
-    );
+</style></head><body><h2>{title}</h2><table><thead><tr><th></th><th>{name}</th><th>{file}</th><th>{seconds}</th><th>instructions</th><th>cycles</th></tr></thead><tbody>"#,
+    )
+    .replace("{lang}", crate::i18n::lang().tag())
+    .replace("{title}", t("cmp.title"))
+    .replace("{name}", t("cmp.name"))
+    .replace("{file}", t("cmp.file"))
+    .replace("{seconds}", t("cmp.seconds"));
     for s in std::iter::once(&c.base).chain(c.targets.iter()) {
         out.push_str(&format!(
             "<tr><td>{}</td><td>{}</td><td><code>{}</code></td><td class=\"n\">{:.3}</td><td>{}</td><td>{}</td></tr>",
@@ -487,17 +491,14 @@ tr.only td{background:#fff8e1}pre{margin:0;white-space:pre-wrap}th.g{border-left
             escape(&s.title),
             escape(&s.source),
             s.duration_s,
-            escape(s.instruction_event.as_deref().unwrap_or("沒有")),
-            escape(s.cycle_event.as_deref().unwrap_or("沒有")),
+            escape(s.instruction_event.as_deref().unwrap_or(t("cmp.none"))),
+            escape(s.cycle_event.as_deref().unwrap_or(t("cmp.none"))),
         ));
     }
     out.push_str("</tbody></table>");
-    out.push_str(&format!(
-        "<p>MIPS／MCPS（佔用）= 取樣到的指令數／cycles ÷ 錄製秒數 ÷ 10<sup>6</sup>，是整段錄製裡用掉的量，不是執行時的速率；IPC = 指令數 ÷ cycles，CPI = cycles ÷ 指令數，都用總數算。每格下方是對基準的差與差 %（基準為 100%）。依全部錄製 {} 相加的負載取最重的列；執行緒以「執行緒 · 行程」名稱對應，函式以「函式 [模組]」對應（函式是取樣落在它本身的量）。</p>",
-        escape(&c.load_by)
-    ));
+    out.push_str(&format!("<p>{}</p>", tf("cmp.definition", &[&escape(&c.load_by)])));
     if !c.extra_columns.is_empty() {
-        out.push_str(&format!("<p>{}</p>", crate::mips::EXTRA_COLUMNS_NOTE));
+        out.push_str(&format!("<p>{}</p>", crate::mips::extra_columns_note()));
     }
     let metrics = metrics(c);
     if !c.notes.is_empty() {
@@ -508,7 +509,12 @@ tr.only td{background:#fff8e1}pre{margin:0;white-space:pre-wrap}th.g{border-left
         out.push_str("</ul>");
     }
     let table = |title: String, rows: &[CompareRow]| {
-        let mut t = format!("<h3>{}</h3><div class=\"scroll\"><table><thead><tr><th rowspan=\"2\">名稱</th><th rowspan=\"2\">狀態</th>", escape(&title));
+        let mut t = format!(
+            "<h3>{}</h3><div class=\"scroll\"><table><thead><tr><th rowspan=\"2\">{}</th><th rowspan=\"2\">{}</th>",
+            escape(&title),
+            crate::i18n::t("cmp.name"),
+            crate::i18n::t("cmp.status")
+        );
         for (name, unit, _) in &metrics {
             let unit = if unit.is_empty() { String::new() } else { format!("<br><small>{unit}</small>") };
             t.push_str(&format!(
@@ -517,9 +523,9 @@ tr.only td{background:#fff8e1}pre{margin:0;white-space:pre-wrap}th.g{border-left
                 escape(name)
             ));
         }
-        t.push_str("<th rowspan=\"2\">負載</th></tr><tr>");
+        t.push_str(&format!("<th rowspan=\"2\">{}</th></tr><tr>", crate::i18n::t("cmp.load")));
         for _ in &metrics {
-            t.push_str("<th class=\"g\">基準</th>");
+            t.push_str(&format!("<th class=\"g\">{}</th>", escape(&c.base.label)));
             for target in &c.targets {
                 t.push_str(&format!("<th title=\"{}\">{}</th>", escape(&target.title), escape(&target.label)));
             }
@@ -561,8 +567,8 @@ tr.only td{background:#fff8e1}pre{margin:0;white-space:pre-wrap}th.g{border-left
         t.push_str("</tbody></table></div>");
         t
     };
-    out.push_str(&table(format!("執行緒（前 {}）", c.threads.len()), &c.threads));
-    out.push_str(&table(format!("函式（前 {}，自身）", c.functions.len()), &c.functions));
+    out.push_str(&table(tf("cmp.threads", &[&c.threads.len()]), &c.threads));
+    out.push_str(&table(tf("cmp.functions", &[&c.functions.len()]), &c.functions));
     out.push_str("</body></html>");
     out
 }
@@ -581,17 +587,18 @@ pub fn csv(c: &Comparison) -> String {
     let mut out = String::from("\u{feff}");
     for s in std::iter::once(&c.base).chain(c.targets.iter()) {
         out.push_str(&format!(
-            "# {},{},{},{:.3} 秒\n",
+            "# {},{},{},{}\n",
             csv_field(&s.label),
             csv_field(&s.title),
             csv_field(&s.source),
-            s.duration_s
+            tf("cmp.csv_seconds", &[&format!("{:.3}", s.duration_s)])
         ));
     }
-    out.push_str("區塊,");
+    out.push_str(t("cmp.section"));
+    out.push(',');
     out.push_str(&headers(c).iter().map(|h| csv_field(h)).collect::<Vec<_>>().join(","));
     out.push('\n');
-    for (section, rows) in [("執行緒", &c.threads), ("函式", &c.functions)] {
+    for (section, rows) in [(t("cmp.thread"), &c.threads), (t("cmp.function"), &c.functions)] {
         for row in rows {
             let fields: Vec<String> = cells(c, row).iter().map(|f| csv_field(f)).collect();
             out.push_str(section);

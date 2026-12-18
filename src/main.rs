@@ -2,6 +2,7 @@ mod compare;
 mod ffi;
 mod frame_graph;
 mod html_writer;
+mod i18n;
 mod mips;
 mod model;
 mod perf_comm;
@@ -25,6 +26,10 @@ struct Cli {
 
     #[command(flatten)]
     legacy: LegacyArgs,
+
+    /// The reports' language: en-US, zh-TW or zh-CN (default zh-TW)
+    #[arg(long, global = true)]
+    lang: Option<String>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -343,6 +348,12 @@ fn run_compare(args: CompareArgs) -> Result<()> {
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let cli = Cli::parse();
+    if let Some(tag) = cli.lang.as_deref() {
+        match i18n::Lang::from_tag(tag) {
+            Some(lang) => i18n::set_lang(lang),
+            None => log::warn!("unknown --lang {tag}: zh-TW"),
+        }
+    }
 
     let result = match cli.command {
         Some(Command::Source(args)) => source_profile::cli::run_source_command(args),

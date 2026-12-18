@@ -762,6 +762,17 @@ class FlameGraphTab {
     }
 }
 
+// The MIPS tables the report writer put in div#mips_summary (simpleperf-report src/mips.rs),
+// moved into their own tab.
+class MipsTab {
+    init(div) {
+        this.div = div;
+        $('div#mips_summary').appendTo(div).css({'display': '', 'margin': '8px 0'});
+    }
+
+    draw() {}
+}
+
 // Show FlameGraphs for samples in an event type, used in FlameGraphTab.
 // 1. Draw 10 FlameGraphs at one time, and use a "More" button to show more FlameGraphs.
 // 2. First draw background of Flamegraphs, then draw details in idle time.
@@ -2358,6 +2369,9 @@ function createTabs() {
     gTabs.addTab('Chart Statistics', new ChartStatTab());
     gTabs.addTab('Sample Table', new SampleTableTab());
     gTabs.addTab('Flamegraph', new FlameGraphTab());
+    if ($('div#mips_summary').length > 0) {
+        gTabs.addTab('MIPS 比較', new MipsTab());
+    }
     if (gFrameGraphData.length > 0) {
         gTabs.addTab('FrameGraph', new FrameGraphTab());
     }

@@ -6,7 +6,7 @@
 //! 10^6, AProfiler's definition everywhere else (GAR, RTB): the whole recording, each
 //! process, each thread and each function (its own samples, the instruction the sample
 //! hit). With `cpu-cycles` recorded too, MCPS (million cycles per second) and CPI follow.
-//! Without an instruction event the report says what to record instead.
+//! Without an instruction event the report has no MIPS tab.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -335,18 +335,14 @@ fn escape(text: &str) -> String {
         .replace('>', "&gt;")
 }
 
-/// The MIPS section put above the report.
+/// The MIPS section, hidden until report_html.js moves it into its own tab ("MIPS 比較",
+/// after Flamegraph). Without an instruction event there is nothing to show and no tab.
 pub fn html(report: &MipsReport) -> String {
     let mut out = String::from(
-        r#"<div id="mips_summary" class="container-fluid" style="margin:8px 0"><h4>MIPS</h4>"#,
+        r#"<div id="mips_summary" class="container-fluid" style="display:none"><h4>MIPS</h4>"#,
     );
     match report {
-        MipsReport::Missing { events } => {
-            out.push_str(&format!(
-                "<p>沒有 instructions 事件，無法計算 MIPS（這次錄的事件：{}）。要 MIPS 請用 <code>-e cpu-cycles,instructions</code> 錄製（AProfiler SimplePerf 頁的 Events 選 <code>cpu-cycles,instructions</code>）。</p>",
-                escape(&events.join(", "))
-            ));
-        }
+        MipsReport::Missing { .. } => return String::new(),
         MipsReport::Summary(summary) => {
             let with_cycles = summary.cycle_event.is_some();
             out.push_str(&format!(
@@ -515,7 +511,7 @@ mod tests {
                 events: vec!["cpu-cycles".into()]
             }
         );
-        assert!(html(&report).contains("cpu-cycles,instructions"));
+        assert!(html(&report).is_empty(), "no MIPS tab without instructions");
         assert!(is_instruction_event("instructions:u") && is_instruction_event("raw-inst-retired"));
         assert!(!is_instruction_event("sched:sched_switch") && is_cycle_event("cpu-cycles:k"));
     }

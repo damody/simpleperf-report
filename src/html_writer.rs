@@ -67,7 +67,7 @@ pub fn write_html(
     let file = std::fs::File::create(output_path)?;
     let mut w = BufWriter::new(file);
 
-    write!(w, "<html><head>")?;
+    write!(w, r#"<html><head><meta charset="utf-8">"#)?;
 
     // CSS links
     for &(kind, _key, url) in URLS {
@@ -103,7 +103,7 @@ pub fn write_html(
     w.write_all(REPORT_HTML_JS.as_bytes())?;
     write!(w, "</script>")?;
 
-    // MIPS above the interactive report (crate::mips).
+    // MIPS, hidden; report_html.js shows it in a tab after Flamegraph (crate::mips).
     if let Some(mips) = mips {
         w.write_all(crate::mips::html(mips).as_bytes())?;
     }

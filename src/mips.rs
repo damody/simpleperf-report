@@ -65,25 +65,124 @@ pub fn is_cycle_event(name: &str) -> bool {
     )
 }
 
-/// A stall-cycle event (`stalled-cycles-frontend`, `stalled-cycles-backend`), shown as a
-/// share of the cycles.
+/// A stall-cycle event (`stalled-cycles-frontend`, `stalled-cycles-backend`).
 pub fn is_stall_event(name: &str) -> bool {
     name.split(':').next().unwrap_or("").starts_with("stalled-cycles")
 }
 
-/// A tracepoint (`sched:sched_switch`) or a software clock: not a count to put per
-/// instruction. `instructions:u` is an event with a modifier, not a tracepoint.
-fn is_extra_event(name: &str) -> bool {
-    let mut parts = name.splitn(2, ':');
-    let event = parts.next().unwrap_or("");
-    let modifier_only = parts
-        .next()
-        .is_none_or(|m| m.len() <= 3 && m.chars().all(|c| "ukhGHp".contains(c)));
-    modifier_only
-        && !is_instruction_event(name)
-        && !is_cycle_event(name)
-        && !event.ends_with("-clock")
+/// A miss event (`cache-misses`, `branch-misses`, `L1-dcache-load-misses`).
+pub fn is_miss_event(name: &str) -> bool {
+    name.split(':').next().unwrap_or("").contains("miss")
 }
+
+/// A tracepoint (`sched:sched_switch`): its samples count occurrences, not a counter.
+/// `instructions:u` is an event with a modifier, not a tracepoint.
+pub fn is_tracepoint(name: &str) -> bool {
+    name.split_once(':')
+        .is_some_and(|(_, m)| !(m.len() <= 3 && m.chars().all(|c| "ukhGHp".contains(c))))
+}
+
+/// How an [`ExtraColumn`] shows its event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ColumnKind {
+    /// Million events per second, as MIPS / MCPS.
+    Rate,
+    /// The event's share of the cycles (stall cycles), %.
+    StallPct,
+    /// Events per 1000 instructions (misses).
+    Mpki,
+    /// How many times (tracepoints).
+    Count,
+}
+
+/// A column for a recorded event other than the instruction and cycle events.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtraColumn {
+    pub event: String,
+    pub kind: ColumnKind,
+}
+
+impl ExtraColumn {
+    /// The unit under the event's name in a header.
+    pub fn unit(&self) -> &'static str {
+        match self.kind {
+            ColumnKind::Rate => "百萬／秒",
+            ColumnKind::StallPct => "% cycles",
+            ColumnKind::Mpki => "MPKI（每千指令）",
+            ColumnKind::Count => "次數",
+        }
+    }
+
+    /// The value from the event's `count` and the row's instructions and cycles (`None`:
+    /// not computable, e.g. a stall share without a cycle event).
+    pub fn value(
+        &self,
+        count: Option<u64>,
+        instructions: Option<u64>,
+        cycles: Option<u64>,
+        duration_s: f64,
+    ) -> Option<f64> {
+        let count = count? as f64;
+        match self.kind {
+            ColumnKind::Rate => Some(count / duration_s / 1e6),
+            ColumnKind::StallPct => cycles.filter(|c| *c > 0).map(|c| count / c as f64 * 100.0),
+            ColumnKind::Mpki => {
+                instructions.filter(|i| *i > 0).map(|i| count / i as f64 * 1000.0)
+            }
+            ColumnKind::Count => Some(count),
+        }
+    }
+
+    /// Decimals shown.
+    pub fn places(&self) -> usize {
+        match self.kind {
+            ColumnKind::Rate | ColumnKind::Mpki => 2,
+            ColumnKind::StallPct => 1,
+            ColumnKind::Count => 0,
+        }
+    }
+
+    pub fn format(&self, value: Option<f64>) -> String {
+        let places = self.places();
+        value.map_or_else(
+            || "-".into(),
+            |v| match self.kind {
+                ColumnKind::StallPct => format!("{v:.places$}%"),
+                _ => format!("{v:.places$}"),
+            },
+        )
+    }
+}
+
+/// The columns of the events other than instructions and cycles, by event name: a
+/// counter's rate, plus a stall event's share of the cycles or a miss event's MPKI; a
+/// tracepoint's count.
+pub fn extra_columns<'a>(events: impl IntoIterator<Item = &'a str>) -> Vec<ExtraColumn> {
+    let mut events: Vec<&str> = events
+        .into_iter()
+        .filter(|e| !is_instruction_event(e) && !is_cycle_event(e))
+        .collect();
+    events.sort();
+    events.dedup();
+    let mut columns = Vec::new();
+    for event in events {
+        let column = |kind| ExtraColumn { event: event.to_owned(), kind };
+        if is_tracepoint(event) {
+            columns.push(column(ColumnKind::Count));
+            continue;
+        }
+        columns.push(column(ColumnKind::Rate));
+        if is_stall_event(event) {
+            columns.push(column(ColumnKind::StallPct));
+        } else if is_miss_event(event) {
+            columns.push(column(ColumnKind::Mpki));
+        }
+    }
+    columns
+}
+
+/// The explanation of [`extra_columns`] for a report.
+pub const EXTRA_COLUMNS_NOTE: &str = "其他事件：百萬／秒 = 該事件取樣 period 的加總 ÷ 錄製秒數 ÷ 10<sup>6</sup>（和 MIPS／MCPS 同一套）；stalled-cycles-* 另列佔 cycles 的 %（該事件數 ÷ cpu-cycles）；名稱含 miss 的（cache-misses、branch-misses 等）另列 MPKI = 該事件數 ÷ 指令數 × 1000；tracepoint 只列次數。沒錄 cpu-cycles 時 % cycles 顯示「-」。事件多於硬體計數器時 simpleperf 會分時多工，各事件都只計入被排上的時間，未做比例換算，和 MIPS／MCPS 相同。";
 
 /// One row of a MIPS table.
 #[derive(Clone, Debug, PartialEq)]
@@ -93,8 +192,7 @@ pub struct MipsRow {
     /// Million cycles per second, with a cycle event recorded.
     pub mcps: Option<f64>,
     pub cpi: Option<f64>,
-    /// One value per [`MipsSummary::extra_events`]: a stall event's share of the cycles
-    /// (%), any other event per 1000 instructions.
+    /// One value per [`MipsSummary::extra_columns`].
     pub extra: Vec<Option<f64>>,
 }
 
@@ -102,9 +200,8 @@ pub struct MipsRow {
 pub struct MipsSummary {
     pub instruction_event: String,
     pub cycle_event: Option<String>,
-    /// The other hardware events recorded (cache-misses, stalled-cycles-*, ...), each a
-    /// column: (name, shown as % of cycles).
-    pub extra_events: Vec<(String, bool)>,
+    /// Columns for the other events recorded (cache-misses, stalled-cycles-*, ...).
+    pub extra_columns: Vec<ExtraColumn>,
     pub duration_s: f64,
     /// Where the duration came from: the record command's `--duration`, or the samples.
     pub duration_source: &'static str,
@@ -167,6 +264,10 @@ pub struct CountsRow {
     pub instructions: Option<u64>,
     /// The cycle event's count; `None` without a cycle event.
     pub cycles: Option<u64>,
+    /// The other events' counts (see [`extra_columns`]); an event the row has no sample
+    /// of is left out.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub other: BTreeMap<String, u64>,
 }
 
 /// A recording's raw counts for comparing two recordings (`compare`): every thread, keyed
@@ -209,9 +310,22 @@ pub fn counts(
     fn rows<K: Copy + std::hash::Hash + Eq>(
         instructions: Option<&HashMap<K, u64>>,
         cycles: Option<&HashMap<K, u64>>,
+        others: &[(&str, &HashMap<K, u64>)],
         name: impl Fn(K) -> String,
     ) -> Vec<CountsRow> {
         let mut by_name: BTreeMap<String, CountsRow> = BTreeMap::new();
+        for (event, map) in others {
+            for (key, count) in *map {
+                let name = name(*key);
+                let row = by_name.entry(name.clone()).or_insert_with(|| CountsRow {
+                    name,
+                    instructions: instructions.map(|_| 0),
+                    cycles: cycles.map(|_| 0),
+                    other: BTreeMap::new(),
+                });
+                *row.other.entry((*event).to_owned()).or_insert(0) += count;
+            }
+        }
         for (map, is_cycles) in [(instructions, false), (cycles, true)] {
             let Some(map) = map else { continue };
             for (key, count) in map {
@@ -220,6 +334,7 @@ pub fn counts(
                     name,
                     instructions: instructions.map(|_| 0),
                     cycles: cycles.map(|_| 0),
+                    other: BTreeMap::new(),
                 });
                 let slot = if is_cycles { &mut row.cycles } else { &mut row.instructions };
                 *slot.get_or_insert(0) += count;
@@ -229,6 +344,19 @@ pub fn counts(
     }
     let mut events: Vec<String> = totals.events.keys().cloned().collect();
     events.sort();
+    let mut other_events = extra_columns(events.iter().map(String::as_str))
+        .into_iter()
+        .map(|c| c.event)
+        .collect::<Vec<_>>();
+    other_events.dedup();
+    let tid_others = other_events
+        .iter()
+        .map(|e| (e.as_str(), &totals.events[e].by_tid))
+        .collect::<Vec<_>>();
+    let func_others = other_events
+        .iter()
+        .map(|e| (e.as_str(), &totals.events[e].by_func))
+        .collect::<Vec<_>>();
     MipsCounts {
         source: source.to_owned(),
         cmdline: cmdline.to_owned(),
@@ -240,6 +368,7 @@ pub fn counts(
         threads: rows(
             instructions.map(|(_, c)| &c.by_tid),
             cycles.map(|(_, c)| &c.by_tid),
+            &tid_others,
             |(pid, tid)| {
                 let thread = match thread_name(tid) {
                     name if name.is_empty() => format!("tid {tid}"),
@@ -254,6 +383,7 @@ pub fn counts(
         functions: rows(
             instructions.map(|(_, c)| &c.by_func),
             cycles.map(|(_, c)| &c.by_func),
+            &func_others,
             &function_name,
         ),
     }
@@ -285,23 +415,24 @@ pub fn summarize(
         .filter(|(name, _)| is_cycle_event(name))
         .max_by_key(|(_, counts)| counts.total);
     let (duration_s, duration_source) = duration(totals, cmdline);
-    let mut extras = totals
-        .events
+    let columns = extra_columns(totals.events.keys().map(String::as_str));
+    let mut extras = columns
         .iter()
-        .filter(|(name, _)| is_extra_event(name))
-        .map(|(name, counts)| (name.clone(), is_stall_event(name), counts))
+        .map(|c| c.event.as_str())
         .collect::<Vec<_>>();
-    extras.sort_by(|a, b| a.0.cmp(&b.0));
-    let with_cycles = cycles.is_some();
+    extras.dedup();
+    let extras = extras
+        .into_iter()
+        .map(|event| (event, &totals.events[event]))
+        .collect::<Vec<_>>();
     let row = |name: String, instr: u64, cyc: Option<u64>, extra: Vec<u64>| {
         let mips = instr as f64 / duration_s / 1e6;
         let mcps = cyc.map(|c| c as f64 / duration_s / 1e6);
-        let extra = extras
+        let extra = columns
             .iter()
-            .zip(extra)
-            .map(|((_, stall, _), count)| match (*stall && with_cycles, cyc) {
-                (true, Some(c)) => (c > 0).then(|| count as f64 / c as f64 * 100.0),
-                _ => (instr > 0).then(|| count as f64 / instr as f64 * 1000.0),
+            .map(|column| {
+                let index = extras.iter().position(|(e, _)| *e == column.event);
+                column.value(index.map(|i| extra[i]), Some(instr), cyc, duration_s)
             })
             .collect();
         MipsRow {
@@ -339,9 +470,9 @@ pub fn summarize(
             .collect()
     }
     let cycle_counts = cycles.map(|(_, c)| c);
-    let by_pid = extras.iter().map(|(_, _, c)| &c.by_pid).collect::<Vec<_>>();
-    let by_tid = extras.iter().map(|(_, _, c)| &c.by_tid).collect::<Vec<_>>();
-    let by_func = extras.iter().map(|(_, _, c)| &c.by_func).collect::<Vec<_>>();
+    let by_pid = extras.iter().map(|(_, c)| &c.by_pid).collect::<Vec<_>>();
+    let by_tid = extras.iter().map(|(_, c)| &c.by_tid).collect::<Vec<_>>();
+    let by_func = extras.iter().map(|(_, c)| &c.by_func).collect::<Vec<_>>();
     let processes = top(&|i| {
         rows_of(&i.by_pid, cycle_counts.map(|c| &c.by_pid), &by_pid, |pid| {
             match process_name(pid) {
@@ -370,17 +501,14 @@ pub fn summarize(
     MipsReport::Summary(MipsSummary {
         instruction_event: instruction_event.clone(),
         cycle_event: cycles.map(|(name, _)| name.clone()),
-        extra_events: extras
-            .iter()
-            .map(|(name, stall, _)| (name.clone(), *stall && with_cycles))
-            .collect(),
+        extra_columns: columns.clone(),
         duration_s,
         duration_source,
         total: row(
             "全部".into(),
             instructions.total,
             cycle_counts.map(|c| c.total),
-            extras.iter().map(|(_, _, c)| c.total).collect(),
+            extras.iter().map(|(_, c)| c.total).collect(),
         ),
         processes,
         threads,
@@ -414,24 +542,24 @@ pub fn html(report: &MipsReport) -> String {
                     escape(cycles)
                 ))
             ));
-            if !summary.extra_events.is_empty() {
-                out.push_str("<p>其他事件：stalled-cycles-* 是佔 cycles 的百分比，其餘是每千條指令的次數（MPKI）；都是取樣 period 的加總。</p>");
+            if !summary.extra_columns.is_empty() {
+                out.push_str(&format!("<p>{EXTRA_COLUMNS_NOTE}</p>"));
             }
             let table = |title: &str, rows: &[MipsRow]| {
                 let mut t = format!(
-                    r#"<h5>{title}</h5><table class="table table-sm table-bordered" style="width:auto"><thead><tr><th>名稱</th><th class="textRight">MIPS</th>{}{}</tr></thead><tbody>"#,
+                    r#"<h5>{title}</h5><div class="mipsScroll"><table class="table table-sm table-bordered" style="width:auto"><thead><tr><th>名稱</th><th class="textRight">MIPS</th>{}{}</tr></thead><tbody>"#,
                     if with_cycles {
                         r#"<th class="textRight">MCPS</th><th class="textRight">CPI</th>"#
                     } else {
                         ""
                     },
                     summary
-                        .extra_events
+                        .extra_columns
                         .iter()
-                        .map(|(name, pct)| format!(
+                        .map(|c| format!(
                             r#"<th class="textRight">{}<br><small>{}</small></th>"#,
-                            escape(name),
-                            if *pct { "% cycles" } else { "／千指令" }
+                            escape(&c.event),
+                            c.unit()
                         ))
                         .collect::<String>()
                 );
@@ -448,19 +576,15 @@ pub fn html(report: &MipsReport) -> String {
                             row.cpi.map_or("-".into(), |v| format!("{v:.2}"))
                         ));
                     }
-                    for (value, (_, pct)) in row.extra.iter().zip(&summary.extra_events) {
+                    for (value, column) in row.extra.iter().zip(&summary.extra_columns) {
                         t.push_str(&format!(
                             r#"<td class="textRight">{}</td>"#,
-                            value.map_or("-".into(), |v| if *pct {
-                                format!("{v:.1}%")
-                            } else {
-                                format!("{v:.2}")
-                            })
+                            column.format(*value)
                         ));
                     }
                     t.push_str("</tr>");
                 }
-                t.push_str("</tbody></table>");
+                t.push_str("</tbody></table></div>");
                 t
             };
             out.push_str(&table("整體", std::slice::from_ref(&summary.total)));
@@ -530,30 +654,48 @@ mod tests {
         assert!(html.contains("2100.0") && html.contains("CPI"), "{html}");
     }
 
-    /// Other hardware events: stall cycles as a share of the cycles, the rest per 1000
-    /// instructions; tracepoints and clocks are left out.
+    /// Other events: each counter's rate (million / s), a stall event's share of the
+    /// cycles, a miss event's MPKI; a tracepoint's count.
     #[test]
-    fn other_events_per_cycle_or_per_kilo_instruction() {
+    fn other_events_rate_and_ratio_columns() {
         let mut totals = totals();
         totals.add("stalled-cycles-backend", 10, 10, 1, 0, 3_000_000_000);
         totals.add("cache-misses", 10, 11, 2, 0, 5_000_000);
         totals.add("sched:sched_switch", 10, 10, 1, 0, 9);
-        totals.add("cpu-clock", 10, 10, 1, 0, 9);
         let MipsReport::Summary(s) =
             summarize(&totals, "", |_| String::new(), |_| String::new(), |_| String::new())
         else {
             panic!()
         };
+        let kinds: Vec<(&str, ColumnKind)> =
+            s.extra_columns.iter().map(|c| (c.event.as_str(), c.kind)).collect();
         assert_eq!(
-            s.extra_events,
-            vec![("cache-misses".into(), false), ("stalled-cycles-backend".into(), true)]
+            kinds,
+            vec![
+                ("cache-misses", ColumnKind::Rate),
+                ("cache-misses", ColumnKind::Mpki),
+                ("sched:sched_switch", ColumnKind::Count),
+                ("stalled-cycles-backend", ColumnKind::Rate),
+                ("stalled-cycles-backend", ColumnKind::StallPct),
+            ]
         );
-        // Thread 10: 3e9 stalled of 6e9 cycles; thread 11: 5e6 misses per 1e9 instructions.
-        assert_eq!(s.threads[0].extra, vec![Some(0.0), Some(50.0)]);
-        assert_eq!(s.threads[1].extra, vec![Some(5.0), Some(0.0)]);
-        let html = html(&MipsReport::Summary(s));
-        assert!(html.contains("% cycles") && html.contains("50.0%") && html.contains("5.00"), "{html}");
-        assert!(!html.contains("sched_switch") && !html.contains("cpu-clock"));
+        // 2 s. Thread 10: 3e9 stalled of 6e9 cycles; thread 11: 5e6 misses, 1e9 instructions.
+        assert_eq!(s.threads[0].extra, vec![Some(0.0), Some(0.0), Some(9.0), Some(1_500.0), Some(50.0)]);
+        assert_eq!(s.threads[1].extra, vec![Some(2.5), Some(5.0), Some(0.0), Some(0.0), Some(0.0)]);
+        let page = html(&MipsReport::Summary(s));
+        assert!(page.contains("% cycles") && page.contains("50.0%") && page.contains("MPKI"), "{page}");
+        // Without cycles: no stall share.
+        let mut no_cycles = CounterTotals::default();
+        no_cycles.add("instructions", 1, 1, 0, 0, 1_000);
+        no_cycles.add("stalled-cycles-frontend", 1, 1, 0, 1_000_000_000, 100);
+        let MipsReport::Summary(s) =
+            summarize(&no_cycles, "", |_| String::new(), |_| String::new(), |_| String::new())
+        else {
+            panic!()
+        };
+        assert_eq!(s.total.extra[1], None);
+        assert!(html(&MipsReport::Summary(s)).contains(">-</td>"));
+        assert!(!is_tracepoint("instructions:u") && is_tracepoint("sched:sched_switch"));
     }
 
     /// Counts for comparing: threads keyed by name and process (same-named threads added

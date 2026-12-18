@@ -57,6 +57,10 @@ const INLINE_CSS: &str = r#"
 .tableCell { font-size: 17px; }
 .boldTableCell { font-weight: bold; font-size: 17px; }
 .textRight { text-align: right; }
+.mipsScroll { overflow-x: auto; max-width: 100%; }
+.mipsScroll table { margin-bottom: 0; }
+.mipsScroll th:first-child, .mipsScroll td:first-child { position: sticky; left: 0; background: #fff; z-index: 1; }
+.mipsScroll + h5 { margin-top: 1rem; }
 "#;
 
 pub fn write_html(

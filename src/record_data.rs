@@ -24,6 +24,8 @@ pub struct RecordData {
     pub libs: LibSet,
     pub functions: FunctionSet,
     pub total_samples: u64,
+    /// Samples with a callchain: none when the recording had no `--call-graph`.
+    pub samples_with_callchain: u64,
     /// Timed samples for frame graph: event_name → (pid, tid) → ThreadSamples.
     pub timed_samples: HashMap<String, HashMap<(u32, u32), ThreadSamples>>,
     /// Frame marker config: (thread_name_pattern, func_substring).
@@ -47,6 +49,7 @@ impl RecordData {
             libs: LibSet::new(),
             functions: FunctionSet::new(),
             total_samples: 0,
+            samples_with_callchain: 0,
             timed_samples: HashMap::new(),
             frame_markers: Vec::new(),
             frame_graph_enabled: true,
@@ -69,6 +72,9 @@ impl RecordData {
             let raw_event = lib.get_event_of_current_sample();
             let symbol = lib.get_symbol_of_current_sample();
             let callchain = lib.get_callchain_of_current_sample();
+            if !callchain.entries.is_empty() {
+                self.samples_with_callchain += 1;
+            }
 
             let event = self
                 .events
@@ -293,6 +299,7 @@ impl RecordData {
                 .unwrap_or_default(),
             record_cmdline: self.cmdline.clone(),
             total_samples: self.total_samples,
+            samples_with_callchain: self.samples_with_callchain,
             process_names,
             thread_names,
             lib_list,
@@ -677,6 +684,9 @@ pub struct RecordInfo {
     pub record_cmdline: String,
     #[serde(rename = "totalSamples")]
     pub total_samples: u64,
+    /// 0: no `--call-graph`, the flame graphs have one level (report_html.js says so).
+    #[serde(rename = "samplesWithCallchain")]
+    pub samples_with_callchain: u64,
     #[serde(rename = "processNames")]
     pub process_names: HashMap<u32, String>,
     #[serde(rename = "threadNames")]

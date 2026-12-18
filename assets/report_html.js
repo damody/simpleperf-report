@@ -567,6 +567,9 @@ class SampleTableTab {
             .then(updateProgress('Draw SampleTable...', 0))
             .then(wait(() => {
                 this.div.empty();
+                if (noCallchain()) {
+                    this.div.append(noCallchainNotice('點函式看到的呼叫者／被呼叫者（callers／callees）只有函式本身'));
+                }
                 views = createViewsForEvents(this.div, (div, eventInfo) => {
                     return new SampleTableView(div, eventInfo);
                 });
@@ -753,6 +756,9 @@ class FlameGraphTab {
             .then(updateProgress('Draw Flamegraph...', 0))
             .then(wait(() => {
                 this.div.empty();
+                if (noCallchain()) {
+                    this.div.append(noCallchainNotice('火焰圖只有一層'));
+                }
                 views = createViewsForEvents(this.div, (div, eventInfo) => {
                     return new FlameGraphViewList(div, eventInfo);
                 });
@@ -771,6 +777,16 @@ class MipsTab {
     }
 
     draw() {}
+}
+
+// The recording had no --call-graph: every sample is one frame, so the flame graphs have
+// one level and the Sample Table has no callers / callees. Old reports lack the count.
+function noCallchain() {
+    return gRecordInfo.samplesWithCallchain === 0 && gRecordInfo.totalSamples > 0;
+}
+
+function noCallchainNotice(what) {
+    return `<div class="alert alert-warning ml-3 mr-3" role="alert">這次錄製沒有開呼叫圖（--call-graph），所以${what}；要看呼叫堆疊請把「呼叫圖」設成 dwarf 或 fp 重錄。</div>`;
 }
 
 // Show FlameGraphs for samples in an event type, used in FlameGraphTab.

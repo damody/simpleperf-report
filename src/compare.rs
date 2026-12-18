@@ -21,7 +21,7 @@ use std::collections::BTreeMap;
 
 use serde::Serialize;
 
-use crate::mips::{CountsRow, MipsCounts};
+use crate::mips::{CountsRow, ExtraColumn, MipsCounts};
 
 /// Rows compared by default.
 pub const TOP_THREADS: usize = 20;
@@ -29,12 +29,15 @@ pub const TOP_FUNCTIONS: usize = 100;
 
 /// One recording's rates of a row; `None`: not computable (event not recorded) or the row
 /// is not in that recording.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Rates {
     pub mips: Option<f64>,
     pub mcps: Option<f64>,
     pub ipc: Option<f64>,
     pub cpi: Option<f64>,
+    /// One per [`Comparison::extra_columns`].
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub extra: Vec<Option<f64>>,
 }
 
 /// Target minus base, and that as a % of the base.
@@ -45,7 +48,7 @@ pub struct Delta {
 }
 
 /// One target's values of a row and its differences from the base.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct TargetCell {
     pub present: bool,
     pub rates: Rates,
@@ -53,6 +56,9 @@ pub struct TargetCell {
     pub mcps: Delta,
     pub ipc: Delta,
     pub cpi: Delta,
+    /// One per [`Comparison::extra_columns`].
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub extra: Vec<Delta>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -89,6 +95,9 @@ pub struct Comparison {
     pub load_by: String,
     /// Why a column is empty, and other caveats.
     pub notes: Vec<String>,
+    /// Columns for the other events any recording has (cache-misses, stalled-cycles-*).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub extra_columns: Vec<ExtraColumn>,
     pub threads: Vec<CompareRow>,
     pub functions: Vec<CompareRow>,
 }
@@ -99,10 +108,26 @@ pub struct Input<'a> {
     pub counts: &'a MipsCounts,
 }
 
-fn rates(row: Option<&CountsRow>, duration_s: f64) -> Rates {
+/// One recording's rows, seconds and recorded events.
+type Recording<'a> = (&'a [CountsRow], f64, &'a [String]);
+
+fn rates(row: Option<&CountsRow>, duration_s: f64, events: &[String], columns: &[ExtraColumn]) -> Rates {
     let Some(row) = row else {
-        return Rates::default();
+        return Rates {
+            extra: vec![None; columns.len()],
+            ..Rates::default()
+        };
     };
+    let extra = columns
+        .iter()
+        .map(|column| {
+            // A recorded event the row has no sample of is 0; an event not recorded, none.
+            let count = row.other.get(&column.event).copied().or_else(|| {
+                events.contains(&column.event).then_some(0)
+            });
+            column.value(count, row.instructions, row.cycles, duration_s)
+        })
+        .collect();
     let per_s = |count: Option<u64>| count.map(|c| c as f64 / duration_s / 1e6);
     let (ipc, cpi) = match (row.instructions, row.cycles) {
         (Some(i), Some(c)) => (
@@ -116,6 +141,7 @@ fn rates(row: Option<&CountsRow>, duration_s: f64) -> Rates {
         mcps: per_s(row.cycles),
         ipc,
         cpi,
+        extra,
     }
 }
 
@@ -210,6 +236,9 @@ fn fill_missing_processes(recordings: &[&[CountsRow]]) -> Vec<Vec<CountsRow>> {
                                 *total.get_or_insert(0) += add;
                             }
                         }
+                        for (event, add) in &row.other {
+                            *sum.other.entry(event.clone()).or_insert(0) += add;
+                        }
                     }
                 }
             }
@@ -219,8 +248,9 @@ fn fill_missing_processes(recordings: &[&[CountsRow]]) -> Vec<Vec<CountsRow>> {
 }
 
 fn compare_rows(
-    base: (&[CountsRow], f64),
-    targets: &[(&[CountsRow], f64)],
+    base: Recording,
+    targets: &[Recording],
+    columns: &[ExtraColumn],
     by_cycles: bool,
     top: usize,
 ) -> Vec<CompareRow> {
@@ -230,7 +260,7 @@ fn compare_rows(
     for row in base.0 {
         names.entry(&row.name).or_insert_with(empty).0 = Some(row);
     }
-    for (index, (rows, _)) in targets.iter().enumerate() {
+    for (index, (rows, _, _)) in targets.iter().enumerate() {
         for row in *rows {
             names.entry(&row.name).or_insert_with(empty).1[index] = Some(row);
         }
@@ -239,13 +269,13 @@ fn compare_rows(
     let mut rows: Vec<CompareRow> = names
         .into_iter()
         .map(|(name, (b, ts))| {
-            let base_rates = rates(b, base.1);
+            let base_rates = rates(b, base.1, base.2, columns);
             let mut load = load_of(&base_rates);
             let cells: Vec<TargetCell> = ts
                 .iter()
                 .zip(targets)
-                .map(|(t, (_, seconds))| {
-                    let r = rates(*t, *seconds);
+                .map(|(t, (_, seconds, events))| {
+                    let r = rates(*t, *seconds, events, columns);
                     load += load_of(&r);
                     TargetCell {
                         present: t.is_some(),
@@ -253,6 +283,12 @@ fn compare_rows(
                         mcps: delta(base_rates.mcps, r.mcps),
                         ipc: delta(base_rates.ipc, r.ipc),
                         cpi: delta(base_rates.cpi, r.cpi),
+                        extra: base_rates
+                            .extra
+                            .iter()
+                            .zip(&r.extra)
+                            .map(|(b, t)| delta(*b, *t))
+                            .collect(),
                         rates: r,
                     }
                 })
@@ -318,15 +354,17 @@ pub fn compare(
     let threads = fill_missing_processes(
         &all().map(|input| input.counts.threads.as_slice()).collect::<Vec<_>>(),
     );
-    let target_threads: Vec<(&[CountsRow], f64)> = threads[1..]
+    let target_threads: Vec<Recording> = threads[1..]
         .iter()
         .zip(targets)
-        .map(|(rows, t)| (rows.as_slice(), t.counts.duration_s))
+        .map(|(rows, t)| (rows.as_slice(), t.counts.duration_s, t.counts.events.as_slice()))
         .collect();
-    let target_functions: Vec<(&[CountsRow], f64)> = targets
+    let target_functions: Vec<Recording> = targets
         .iter()
-        .map(|t| (t.counts.functions.as_slice(), t.counts.duration_s))
+        .map(|t| (t.counts.functions.as_slice(), t.counts.duration_s, t.counts.events.as_slice()))
         .collect();
+    let extra_columns =
+        crate::mips::extra_columns(all().flat_map(|input| input.counts.events.iter().map(String::as_str)));
     Comparison {
         base: side("基準".into(), base),
         targets: targets
@@ -337,17 +375,20 @@ pub fn compare(
         load_by: if by_cycles { "MCPS" } else { "MIPS" }.into(),
         notes,
         threads: compare_rows(
-            (&threads[0], base.counts.duration_s),
+            (&threads[0], base.counts.duration_s, &base.counts.events),
             &target_threads,
+            &extra_columns,
             by_cycles,
             top_threads,
         ),
         functions: compare_rows(
-            (&base.counts.functions, base.counts.duration_s),
+            (&base.counts.functions, base.counts.duration_s, &base.counts.events),
             &target_functions,
+            &extra_columns,
             by_cycles,
             top_functions,
         ),
+        extra_columns,
     }
 }
 
@@ -366,22 +407,38 @@ fn signed(value: Option<f64>, places: usize, suffix: &str) -> String {
     value.map_or_else(|| "-".into(), |v| format!("{v:+.places$}{suffix}"))
 }
 
-/// The metrics: name, decimals, and whether higher means more work (for the colours).
+/// The fixed metrics: name and decimals; the [`Comparison::extra_columns`] follow.
 const METRICS: [(&str, usize); 4] = [("MIPS", 1), ("MCPS", 1), ("IPC", 3), ("CPI", 3)];
 
+/// Every metric of `c`: its name, unit (empty for the fixed ones) and decimals.
+fn metrics(c: &Comparison) -> Vec<(String, &'static str, usize)> {
+    METRICS
+        .iter()
+        .map(|(name, places)| ((*name).to_owned(), "", *places))
+        .chain(c.extra_columns.iter().map(|col| (col.event.clone(), col.unit(), col.places())))
+        .collect()
+}
+
 fn metric(rates: &Rates, index: usize) -> Option<f64> {
-    [rates.mips, rates.mcps, rates.ipc, rates.cpi][index]
+    match index {
+        0..4 => [rates.mips, rates.mcps, rates.ipc, rates.cpi][index],
+        _ => rates.extra.get(index - 4).copied().flatten(),
+    }
 }
 
 fn metric_delta(cell: &TargetCell, index: usize) -> Delta {
-    [cell.mips, cell.mcps, cell.ipc, cell.cpi][index]
+    match index {
+        0..4 => [cell.mips, cell.mcps, cell.ipc, cell.cpi][index],
+        _ => cell.extra.get(index - 4).copied().unwrap_or_default(),
+    }
 }
 
 /// Column headers of the flat (CSV / App) table: name, presence, then per metric the base
 /// and each target's value, difference and %.
 pub fn headers(c: &Comparison) -> Vec<String> {
     let mut headers = vec!["名稱".to_owned(), "狀態".to_owned()];
-    for (name, _) in METRICS {
+    for (name, unit, _) in metrics(c) {
+        let name = if unit.is_empty() { name } else { format!("{name} {unit}") };
         headers.push(format!("基準 {name}"));
         for target in &c.targets {
             headers.push(format!("{} {name}", target.label));
@@ -394,9 +451,9 @@ pub fn headers(c: &Comparison) -> Vec<String> {
 }
 
 /// A row's cells, matching [`headers`].
-pub fn cells(row: &CompareRow) -> Vec<String> {
+pub fn cells(c: &Comparison, row: &CompareRow) -> Vec<String> {
     let mut cells = vec![row.name.clone(), row.presence.clone()];
-    for (index, (_, places)) in METRICS.iter().enumerate() {
+    for (index, (_, _, places)) in metrics(c).iter().enumerate() {
         cells.push(num(metric(&row.base, index), *places));
         for cell in &row.targets {
             let d = metric_delta(cell, index);
@@ -419,6 +476,7 @@ table{border-collapse:collapse;margin:8px 0 20px}th,td{border:1px solid #ccc;pad
 th{background:#f0f0f0;position:sticky;top:0}td.n{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
 td.n small{display:block;color:#666}small.up{color:#b00020!important}small.down{color:#1b7f3b!important}
 tr.only td{background:#fff8e1}pre{margin:0;white-space:pre-wrap}th.g{border-left:2px solid #999}td.g{border-left:2px solid #999}
+.scroll{overflow-x:auto;max-width:100%}.scroll table{margin-bottom:4px}.scroll td:first-child{position:sticky;left:0;background:#fff;z-index:1}.scroll tr.only td:first-child{background:#fff8e1}.scroll thead tr:first-child th:first-child{left:0;z-index:2}
 .notes li{color:#8a5a00}code{background:#f4f4f4;padding:0 3px}
 </style></head><body><h2>SimplePerf 比較</h2><table><thead><tr><th></th><th>名稱</th><th>檔案</th><th>秒數</th><th>instructions</th><th>cycles</th></tr></thead><tbody>"#,
     );
@@ -438,6 +496,10 @@ tr.only td{background:#fff8e1}pre{margin:0;white-space:pre-wrap}th.g{border-left
         "<p>MIPS／MCPS（佔用）= 取樣到的指令數／cycles ÷ 錄製秒數 ÷ 10<sup>6</sup>，是整段錄製裡用掉的量，不是執行時的速率；IPC = 指令數 ÷ cycles，CPI = cycles ÷ 指令數，都用總數算。每格下方是對基準的差與差 %（基準為 100%）。依全部錄製 {} 相加的負載取最重的列；執行緒以「執行緒 · 行程」名稱對應，函式以「函式 [模組]」對應（函式是取樣落在它本身的量）。</p>",
         escape(&c.load_by)
     ));
+    if !c.extra_columns.is_empty() {
+        out.push_str(&format!("<p>{}</p>", crate::mips::EXTRA_COLUMNS_NOTE));
+    }
+    let metrics = metrics(c);
     if !c.notes.is_empty() {
         out.push_str(r#"<ul class="notes">"#);
         for note in &c.notes {
@@ -446,15 +508,17 @@ tr.only td{background:#fff8e1}pre{margin:0;white-space:pre-wrap}th.g{border-left
         out.push_str("</ul>");
     }
     let table = |title: String, rows: &[CompareRow]| {
-        let mut t = format!("<h3>{}</h3><table><thead><tr><th rowspan=\"2\">名稱</th><th rowspan=\"2\">狀態</th>", escape(&title));
-        for (name, _) in METRICS {
+        let mut t = format!("<h3>{}</h3><div class=\"scroll\"><table><thead><tr><th rowspan=\"2\">名稱</th><th rowspan=\"2\">狀態</th>", escape(&title));
+        for (name, unit, _) in &metrics {
+            let unit = if unit.is_empty() { String::new() } else { format!("<br><small>{unit}</small>") };
             t.push_str(&format!(
-                "<th class=\"g\" colspan=\"{}\">{name}</th>",
-                1 + c.targets.len()
+                "<th class=\"g\" colspan=\"{}\">{}{unit}</th>",
+                1 + c.targets.len(),
+                escape(name)
             ));
         }
         t.push_str("<th rowspan=\"2\">負載</th></tr><tr>");
-        for _ in METRICS {
+        for _ in &metrics {
             t.push_str("<th class=\"g\">基準</th>");
             for target in &c.targets {
                 t.push_str(&format!("<th title=\"{}\">{}</th>", escape(&target.title), escape(&target.label)));
@@ -468,7 +532,7 @@ tr.only td{background:#fff8e1}pre{margin:0;white-space:pre-wrap}th.g{border-left
                 escape(&row.name),
                 escape(&row.presence)
             ));
-            for (index, (_, places)) in METRICS.iter().enumerate() {
+            for (index, (_, _, places)) in metrics.iter().enumerate() {
                 t.push_str(&format!("<td class=\"n g\">{}</td>", num(metric(&row.base, index), *places)));
                 for cell in &row.targets {
                     let d = metric_delta(cell, index);
@@ -494,7 +558,7 @@ tr.only td{background:#fff8e1}pre{margin:0;white-space:pre-wrap}th.g{border-left
             }
             t.push_str(&format!("<td class=\"n\">{:.1}</td></tr>", row.load));
         }
-        t.push_str("</tbody></table>");
+        t.push_str("</tbody></table></div>");
         t
     };
     out.push_str(&table(format!("執行緒（前 {}）", c.threads.len()), &c.threads));
@@ -529,7 +593,7 @@ pub fn csv(c: &Comparison) -> String {
     out.push('\n');
     for (section, rows) in [("執行緒", &c.threads), ("函式", &c.functions)] {
         for row in rows {
-            let fields: Vec<String> = cells(row).iter().map(|f| csv_field(f)).collect();
+            let fields: Vec<String> = cells(c, row).iter().map(|f| csv_field(f)).collect();
             out.push_str(section);
             out.push(',');
             out.push_str(&fields.join(","));
@@ -548,6 +612,7 @@ mod tests {
             name: name.into(),
             instructions,
             cycles,
+            other: Default::default(),
         }
     }
 
@@ -691,7 +756,33 @@ mod tests {
         let c3 = c.threads.iter().find(|r| r.name == "c · p").unwrap();
         assert_eq!(c3.presence, "僅對照 3");
         assert_eq!(headers(&c).len(), 2 + 4 * (1 + 3 * 3) + 1);
-        assert_eq!(cells(a).len(), headers(&c).len());
+        assert_eq!(cells(&c, a).len(), headers(&c).len());
+    }
+
+    /// Other events: their columns from any recording; a recording without the event
+    /// shows none, a recorded event a row has no sample of is 0.
+    #[test]
+    fn other_events_compare_as_extra_columns() {
+        let mut base = counts(10.0, vec![row("a · p", Some(10_000_000_000), Some(20_000_000_000)), row("b · p", Some(1_000_000_000), Some(1_000_000_000))], vec![]);
+        base.events.push("stalled-cycles-backend".into());
+        base.threads[0].other.insert("stalled-cycles-backend".into(), 5_000_000_000);
+        let mut target = counts(10.0, vec![row("a · p", Some(10_000_000_000), Some(20_000_000_000))], vec![]);
+        target.events.push("cache-misses".into());
+        target.threads[0].other.insert("cache-misses".into(), 10_000_000);
+        let c = compare(&input(&base), &[input(&target)], 20, 100);
+        let names: Vec<(&str, &str)> = c.extra_columns.iter().map(|col| (col.event.as_str(), col.unit())).collect();
+        assert_eq!(names, vec![("cache-misses", "百萬／秒"), ("cache-misses", "MPKI（每千指令）"), ("stalled-cycles-backend", "百萬／秒"), ("stalled-cycles-backend", "% cycles")]);
+        let a = c.threads.iter().find(|r| r.name == "a · p").unwrap();
+        // Base: no cache-misses recorded; 5e9 of 2e10 cycles stalled over 10 s.
+        assert_eq!(a.base.extra, vec![None, None, Some(500.0), Some(25.0)]);
+        // Target: 1e7 misses over 10 s, per 1e10 instructions; no stall event.
+        assert_eq!(a.targets[0].rates.extra, vec![Some(1.0), Some(1.0), None, None]);
+        let b = c.threads.iter().find(|r| r.name == "b · p").unwrap();
+        assert_eq!(b.base.extra[2], Some(0.0));
+        assert_eq!(headers(&c).len(), 2 + 8 * (1 + 3) + 1);
+        assert_eq!(cells(&c, a).len(), headers(&c).len());
+        let page = html(&c);
+        assert!(page.contains("% cycles") && page.contains("class=\"scroll\""), "{page}");
     }
 
     /// Without cycles in a recording: no MCPS / IPC / CPI there, the rows ranked by MIPS,
